@@ -1,0 +1,719 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable validation & identity helpers
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwnerBootstrapAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'donjuanwh@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function hasUserDoc() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveAccount() {
+      return hasUserDoc()
+        && userData().accountStatus == 'aktif'
+        && userData().get('mustChangePassword', false) != true;
+    }
+
+    function isAdmin() {
+      return isOwnerBootstrapAdmin()
+        || (isActiveAccount() && userData().role == 'admin')
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isSupervisor() {
+      return isActiveAccount() && userData().role == 'supervisor';
+    }
+
+    function isPetugas() {
+      return isActiveAccount() && userData().role == 'petugas';
+    }
+
+    function samePleton(data) {
+      return isActiveAccount()
+        && 'pleton' in data
+        && data.pleton is string
+        && data.pleton == userData().pleton;
+    }
+
+    function isOwner(data) {
+      return isActiveAccount()
+        && 'created_by_uid' in data
+        && data.created_by_uid is string
+        && data.created_by_uid == request.auth.uid;
+    }
+
+    function isApprovedOrClosed(data) {
+      return data.get('status', '') in ['disetujui', 'Closed', 'terkirim', 'Terkirim', 'menunggu_verifikasi'];
+    }
+
+    function isValidUserAccountDoc(data) {
+      return data.keys().hasAll(['uid', 'nik', 'nama', 'pleton', 'role', 'accountStatus', 'mustChangePassword'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128
+        && data.nik is string && data.nik.size() >= 4 && data.nik.size() <= 32
+        && data.nama is string && data.nama.size() > 0 && data.nama.size() <= 160
+        && data.pleton is string && data.pleton.size() > 0 && data.pleton.size() <= 64
+        && data.role in ['petugas', 'supervisor', 'admin']
+        && data.accountStatus in ['belum_diaktifkan', 'aktif', 'nonaktif', 'terkunci']
+        && data.mustChangePassword is bool;
+    }
+
+    function isValidOperationalCreate(recordId, data) {
+      return isValidId(recordId)
+        && data.keys().hasAll(['id', 'tanggal'])
+        && data.id is string && data.id == recordId
+        && data.tanggal is string && data.tanggal.size() > 0 && data.tanggal.size() <= 32;
+    }
+
+    function isValidOperationalUpdate(recordId, data) {
+      return isValidId(recordId)
+        && data.keys().hasAll(['id', 'tanggal'])
+        && data.id is string && data.id == recordId
+        && data.tanggal is string && data.tanggal.size() > 0 && data.tanggal.size() <= 32;
+    }
+
+    // Connection check document (authenticated only)
+    match /test/{docId} {
+      allow read: if isSignedIn();
+    }
+
+    // User Account Allowlist & RBAC Profile (PII isolated: owner self-read or Admin)
+    match /users/{userId} {
+      allow get: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(userId) && isValidUserAccountDoc(request.resource.data);
+      allow delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isSignedIn()
+        && request.auth.uid == userId
+        && isValidUserAccountDoc(request.resource.data)
+        && resource.data.accountStatus in ['aktif', 'belum_diaktifkan']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'accountStatus',
+          'mustChangePassword',
+          'passwordChangedAt',
+          'lastLoginAt',
+          'updatedAt',
+          'failedLoginAttempts',
+          'lockedUntil'
+        ])
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.pleton == resource.data.pleton
+        && request.resource.data.nik == resource.data.nik
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.get('officerId', '') == resource.data.get('officerId', '')
+        && request.resource.data.accountStatus in ['aktif', 'terkunci']
+      );
+    }
+
+    // Non-PII Staff Directory for operational form dropdowns
+    match /staff_directory/{staffId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if isAdmin()
+        && isValidId(staffId)
+        && request.resource.data.keys().hasAll(['id', 'nama', 'pleton', 'isActive'])
+        && request.resource.data.keys().hasOnly(['id', 'nama', 'pleton', 'jabatan', 'isActive'])
+        && request.resource.data.id == staffId
+        && request.resource.data.nama is string && request.resource.data.nama.size() <= 160
+        && request.resource.data.pleton is string && request.resource.data.pleton.size() <= 64
+        && request.resource.data.isActive is bool;
+      allow delete: if isAdmin();
+    }
+
+    // Admin-only Master Pleton & NIK Account Registry
+    match /officers/{officerId} {
+      allow read, delete: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(officerId)
+        && request.resource.data.keys().hasAll(['id', 'nama', 'pleton'])
+        && request.resource.data.id == officerId
+        && request.resource.data.nama is string && request.resource.data.nama.size() <= 160;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && (request.auth.uid == adminId || isAdmin());
+      allow list, write: if isAdmin();
+    }
+
+    // Immutable Security & Operational Audit Logs (Admin-only read)
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && request.resource.data.keys().hasAll(['id', 'timestamp', 'action', 'module', 'recordId'])
+        && request.resource.data.id == logId
+        && request.resource.data.timestamp is string && request.resource.data.timestamp.size() <= 64
+        && request.resource.data.action is string && request.resource.data.action.size() <= 40
+        && request.resource.data.module is string && request.resource.data.module.size() <= 64
+        && request.resource.data.recordId is string && request.resource.data.recordId.size() <= 128
+        && (!('actorUid' in request.resource.data) || request.resource.data.actorUid == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // Operational Collections with Pleton & Creator Enforcement
+    match /harian/{recordId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create: if isValidOperationalCreate(recordId, request.resource.data) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.get('created_by_uid', '') == request.auth.uid
+          && request.resource.data.get('pleton', '') == userData().pleton
+        )
+      );
+      allow update: if isValidOperationalUpdate(recordId, request.resource.data) && (
+        isAdmin()
+        || (isSupervisor() && samePleton(resource.data) && request.resource.data.get('pleton', '') == resource.data.get('pleton', ''))
+        || (
+          isPetugas()
+          && isOwner(resource.data)
+          && request.resource.data.get('created_by_uid', '') == resource.data.get('created_by_uid', '')
+          && request.resource.data.get('pleton', '') == resource.data.get('pleton', '')
+          && !isApprovedOrClosed(resource.data)
+          && request.resource.data.get('verified_at', null) == resource.data.get('verified_at', null)
+        )
+      );
+      allow delete: if isAdmin() || (isActiveAccount() && isOwner(resource.data) && !isApprovedOrClosed(resource.data));
+    }
+
+    match /pelumpuhan/{recordId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create: if isValidOperationalCreate(recordId, request.resource.data) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.get('created_by_uid', '') == request.auth.uid
+          && request.resource.data.get('pleton', '') == userData().pleton
+        )
+      );
+      allow update: if isValidOperationalUpdate(recordId, request.resource.data) && (
+        isAdmin()
+        || (isSupervisor() && samePleton(resource.data) && request.resource.data.get('pleton', '') == resource.data.get('pleton', ''))
+        || (
+          isPetugas()
+          && isOwner(resource.data)
+          && request.resource.data.get('created_by_uid', '') == resource.data.get('created_by_uid', '')
+          && request.resource.data.get('pleton', '') == resource.data.get('pleton', '')
+          && !isApprovedOrClosed(resource.data)
+          && request.resource.data.get('verified_at', null) == resource.data.get('verified_at', null)
+        )
+      );
+      allow delete: if isAdmin() || (isActiveAccount() && isOwner(resource.data) && !isApprovedOrClosed(resource.data));
+    }
+
+    match /strike/{recordId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create: if isValidOperationalCreate(recordId, request.resource.data) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.get('created_by_uid', '') == request.auth.uid
+          && request.resource.data.get('pleton', '') == userData().pleton
+        )
+      );
+      allow update: if isValidOperationalUpdate(recordId, request.resource.data) && (
+        isAdmin()
+        || (isSupervisor() && samePleton(resource.data) && request.resource.data.get('pleton', '') == resource.data.get('pleton', ''))
+        || (
+          isPetugas()
+          && isOwner(resource.data)
+          && request.resource.data.get('created_by_uid', '') == resource.data.get('created_by_uid', '')
+          && request.resource.data.get('pleton', '') == resource.data.get('pleton', '')
+          && !isApprovedOrClosed(resource.data)
+          && request.resource.data.get('verified_at', null) == resource.data.get('verified_at', null)
+        )
+      );
+      allow delete: if isAdmin() || (isActiveAccount() && isOwner(resource.data) && !isApprovedOrClosed(resource.data));
+    }
+
+    match /occurrence/{recordId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create: if isValidOperationalCreate(recordId, request.resource.data) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.get('created_by_uid', '') == request.auth.uid
+          && request.resource.data.get('pleton', '') == userData().pleton
+        )
+      );
+      allow update: if isValidOperationalUpdate(recordId, request.resource.data) && (
+        isAdmin()
+        || (isSupervisor() && samePleton(resource.data) && request.resource.data.get('pleton', '') == resource.data.get('pleton', ''))
+        || (
+          isPetugas()
+          && isOwner(resource.data)
+          && request.resource.data.get('created_by_uid', '') == resource.data.get('created_by_uid', '')
+          && request.resource.data.get('pleton', '') == resource.data.get('pleton', '')
+          && !isApprovedOrClosed(resource.data)
+          && request.resource.data.get('verified_at', null) == resource.data.get('verified_at', null)
+        )
+      );
+      allow delete: if isAdmin() || (isActiveAccount() && isOwner(resource.data) && !isApprovedOrClosed(resource.data));
+    }
+
+    match /habitat/{recordId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create: if isValidOperationalCreate(recordId, request.resource.data) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.get('created_by_uid', '') == request.auth.uid
+          && request.resource.data.get('pleton', '') == userData().pleton
+        )
+      );
+      allow update: if isValidOperationalUpdate(recordId, request.resource.data) && (
+        isAdmin()
+        || (isSupervisor() && samePleton(resource.data) && request.resource.data.get('pleton', '') == resource.data.get('pleton', ''))
+        || (
+          isPetugas()
+          && isOwner(resource.data)
+          && request.resource.data.get('created_by_uid', '') == resource.data.get('created_by_uid', '')
+          && request.resource.data.get('pleton', '') == resource.data.get('pleton', '')
+          && !isApprovedOrClosed(resource.data)
+          && request.resource.data.get('verified_at', null) == resource.data.get('verified_at', null)
+        )
+      );
+      allow delete: if isAdmin() || (isActiveAccount() && isOwner(resource.data) && !isApprovedOrClosed(resource.data));
+    }
+
+    match /populasi/{recordId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if (isAdmin() || isActiveAccount())
+        && isValidId(recordId)
+        && request.resource.data.keys().hasAll(['id', 'tanggal'])
+        && request.resource.data.id is string && request.resource.data.id == recordId
+        && request.resource.data.tanggal is string && request.resource.data.tanggal.size() <= 32;
+      allow delete: if isAdmin();
+    }
+
+    // Bird Population Patrol Monitoring Collections
+    match /bird_species/{speciesId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /monitoring_locations/{locationId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /patrol_sessions/{sessionId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create: if isValidId(sessionId) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.get('created_by_uid', '') == request.auth.uid
+          && request.resource.data.get('pleton', '') == userData().pleton
+        )
+      );
+      allow update: if isValidId(sessionId) && (
+        isAdmin()
+        || (isSupervisor() && samePleton(resource.data))
+        || (isPetugas() && isOwner(resource.data) && !isApprovedOrClosed(resource.data))
+      );
+      allow delete: if isAdmin() || (isActiveAccount() && isOwner(resource.data) && !isApprovedOrClosed(resource.data));
+    }
+
+    match /bird_observations/{observationId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create, update: if isValidId(observationId) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.get('pleton', '') == userData().pleton
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    // KKOP Bandara Soekarno-Hatta (CGK) Collections
+    function isValidKkopSurface(data) {
+      return data.keys().hasAll(['id', 'jenis_kawasan', 'runway_terkait', 'geometry', 'batas_ketinggian', 'sumber_dokumen', 'versi', 'aktif'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.jenis_kawasan is string && data.jenis_kawasan.size() > 0 && data.jenis_kawasan.size() <= 200
+        && data.runway_terkait is list && data.runway_terkait.size() > 0
+        && data.geometry is map && data.geometry.type in ['Polygon', 'MultiPolygon'] && data.geometry.crs == 'WGS84' && data.geometry.rings is list
+        && data.batas_ketinggian is map && data.batas_ketinggian.nilai is number && data.batas_ketinggian.satuan in ['m', 'ft'] && data.batas_ketinggian.datum_acuan in ['AGL', 'MSL']
+        && data.sumber_dokumen is map && data.sumber_dokumen.nomor is string && data.sumber_dokumen.tanggal is string
+        && data.versi is string && data.versi.size() > 0 && data.versi.size() <= 64
+        && data.aktif is bool;
+    }
+
+    function isValidKkopConfig(data) {
+      return data.keys().hasAll(['id', 'kode', 'nama', 'warna', 'pola_arsir', 'aktif'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.kode is string && data.kode.size() > 0 && data.kode.size() <= 32
+        && data.nama is string && data.nama.size() > 0 && data.nama.size() <= 200
+        && data.warna is string && data.warna.size() > 0 && data.warna.size() <= 32
+        && data.pola_arsir is string
+        && data.aktif is bool;
+    }
+
+    function isValidKkopVersion(data) {
+      return data.keys().hasAll(['id', 'versi_baru', 'diubah_oleh', 'diubah_pada', 'action'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.versi_baru is string && data.versi_baru.size() > 0 && data.versi_baru.size() <= 64
+        && data.diubah_oleh is string && data.diubah_oleh.size() > 0 && data.diubah_oleh.size() <= 128
+        && data.diubah_pada is string
+        && data.action in ['UPLOAD', 'REPLACE', 'CONFIG_UPDATE', 'TOGGLE_ACTIVE'];
+    }
+
+    match /kkop_surfaces/{surfaceId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if isAdmin() && isValidId(surfaceId) && isValidKkopSurface(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /kkop_configs/{configId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if isAdmin() && isValidId(configId) && isValidKkopConfig(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /kkop_versions/{versionId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create: if isAdmin() && isValidId(versionId) && isValidKkopVersion(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Weather Monitoring (WIII / Soekarno-Hatta) Collections
+    function isValidWeatherObservation(data) {
+      return data.keys().hasAll(['id', 'icao', 'iata', 'timezone', 'timestampIso', 'source', 'thunderstorm'])
+        && data.keys().hasOnly([
+          'id', 'icao', 'iata', 'airportName', 'location', 'timezone',
+          'timestampIso', 'observedAtWib', 'fetchedAtIso', 'fetchedAtWib',
+          'temperatureC', 'dewpointC', 'humidityPct', 'windSpeedKt',
+          'windDirectionDeg', 'windDirectionCardinal', 'windGustKt',
+          'rainfallMm', 'visibilityM', 'visibilityKm', 'cloudCoveragePct',
+          'cloudOktas', 'pressureHpa', 'weatherCondition', 'weatherDescriptionId',
+          'thunderstorm', 'source', 'sourceDetail', 'rawMetar', 'rawTaf',
+          'connectionStatus', 'recordedBy'
+        ])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.icao == 'WIII'
+        && data.iata == 'CGK'
+        && data.timezone == 'Asia/Jakarta'
+        && data.timestampIso is string && data.timestampIso.size() > 0 && data.timestampIso.size() <= 64
+        && data.source in ['BMKG', 'METAR_WIII', 'OPEN_METEO', 'OPENWEATHER', 'CACHE']
+        && data.thunderstorm is bool
+        && (!('weatherCondition' in data) || data.weatherCondition == null || (data.weatherCondition is string && data.weatherCondition.size() <= 160))
+        && (!('weatherDescriptionId' in data) || data.weatherDescriptionId == null || (data.weatherDescriptionId is string && data.weatherDescriptionId.size() <= 160))
+        && (!('sourceDetail' in data) || data.sourceDetail == null || (data.sourceDetail is string && data.sourceDetail.size() <= 160))
+        && (!('rawMetar' in data) || data.rawMetar == null || (data.rawMetar is string && data.rawMetar.size() <= 400))
+        && (!('rawTaf' in data) || data.rawTaf == null || (data.rawTaf is string && data.rawTaf.size() <= 800));
+    }
+
+    function isValidWeatherThreshold(data) {
+      return data.keys().hasAll([
+          'id', 'windSpeedWarningKt', 'windSpeedAlertKt',
+          'windGustWarningKt', 'windGustAlertKt',
+          'rainfallWarningMm', 'rainfallAlertMm',
+          'visibilityWarningM', 'visibilityAlertM',
+          'tempHighWarningC', 'tempHighAlertC',
+          'humidityHighWarningPct', 'thunderstormAlert',
+          'isValidated', 'validatedByAdmin', 'sopReference', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'windSpeedWarningKt', 'windSpeedAlertKt',
+          'windGustWarningKt', 'windGustAlertKt',
+          'rainfallWarningMm', 'rainfallAlertMm',
+          'visibilityWarningM', 'visibilityAlertM',
+          'tempHighWarningC', 'tempHighAlertC',
+          'humidityHighWarningPct', 'thunderstormAlert',
+          'isValidated', 'validatedByAdmin', 'validatedAt',
+          'sopReference', 'notes', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 64 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.windSpeedWarningKt is number && data.windSpeedAlertKt is number && data.windSpeedWarningKt <= data.windSpeedAlertKt
+        && data.windGustWarningKt is number && data.windGustAlertKt is number && data.windGustWarningKt <= data.windGustAlertKt
+        && data.rainfallWarningMm is number && data.rainfallAlertMm is number && data.rainfallWarningMm <= data.rainfallAlertMm
+        && data.visibilityWarningM is number && data.visibilityAlertM is number && data.visibilityAlertM <= data.visibilityWarningM
+        && data.tempHighWarningC is number && data.tempHighAlertC is number && data.tempHighWarningC <= data.tempHighAlertC
+        && data.humidityHighWarningPct is number
+        && data.thunderstormAlert is bool
+        && data.isValidated is bool
+        && data.validatedByAdmin is string && data.validatedByAdmin.size() > 0 && data.validatedByAdmin.size() <= 128
+        && data.sopReference is string && data.sopReference.size() <= 200
+        && (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500))
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    match /weather_observations/{obsId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if (isAdmin() || isActiveAccount()) && isValidId(obsId) && isValidWeatherObservation(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /weather_alert_thresholds/{configId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if isAdmin() && isValidId(configId) && isValidWeatherThreshold(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // Six Operational Zones (Zona 1 - Zona 6) Official Polygons & Version Audit Collections
+    function isValidOperationalZonePolygon(data) {
+      return data.keys().hasAll(['id', 'zone_id', 'zone_name', 'operational_category', 'geometry', 'sumber_dokumen', 'versi', 'aktif'])
+        && data.keys().hasOnly([
+          'id', 'zone_id', 'zone_name', 'operational_category', 'geometry',
+          'sumber_dokumen', 'versi', 'aktif', 'keterangan', 'updated_at', 'updated_by'
+        ])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.zone_id in ['ZONA_1', 'ZONA_2', 'ZONA_3', 'ZONA_4', 'ZONA_5', 'ZONA_6']
+        && data.zone_name is string && data.zone_name.size() > 0 && data.zone_name.size() <= 160
+        && data.operational_category is string && data.operational_category.size() > 0 && data.operational_category.size() <= 100
+        && data.geometry is map && data.geometry.type in ['Polygon', 'MultiPolygon'] && data.geometry.crs == 'WGS84' && data.geometry.rings is list
+        && data.sumber_dokumen is map && data.sumber_dokumen.nomor is string && data.sumber_dokumen.tanggal is string
+        && data.versi is string && data.versi.size() > 0 && data.versi.size() <= 64
+        && data.aktif is bool;
+    }
+
+    function isValidOperationalZoneVersion(data) {
+      return data.keys().hasAll(['id', 'versi_baru', 'diubah_oleh', 'diubah_pada', 'jumlah_zona', 'action'])
+        && data.keys().hasOnly([
+          'id', 'versi_baru', 'versi_lama', 'diubah_oleh', 'diubah_pada',
+          'sumber_dokumen', 'jumlah_zona', 'catatan', 'action'
+        ])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.versi_baru is string && data.versi_baru.size() > 0 && data.versi_baru.size() <= 64
+        && data.diubah_oleh is string && data.diubah_oleh.size() > 0 && data.diubah_oleh.size() <= 128
+        && data.diubah_pada is string
+        && data.jumlah_zona is number
+        && data.action in ['UPLOAD', 'REPLACE', 'TOGGLE_ACTIVE'];
+    }
+
+    match /operational_zone_polygons/{polygonId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if isAdmin() && isValidId(polygonId) && isValidOperationalZonePolygon(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /operational_zone_versions/{versionId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create: if isAdmin() && isValidId(versionId) && isValidOperationalZoneVersion(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Official WHU Reports (WOR / WSR / WHR) & Monthly Sequential Counters
+    function isFinalOfficialStatus(status) {
+      return status in ['Tervalidasi', 'Final Report', 'Selesai'];
+    }
+
+    function isValidOfficialReport(reportId, data) {
+      return isValidId(reportId)
+        && data.keys().hasAll([
+          'id', 'reportType', 'docCode', 'documentNumber', 'yearMonth',
+          'sequenceNumber', 'status', 'createdAtIso', 'updatedAtIso',
+          'waktuLaporanWib', 'pelapor', 'pleton', 'created_by_uid'
+        ])
+        && data.keys().hasOnly([
+          'id', 'reportType', 'docCode', 'documentNumber', 'yearMonth',
+          'sequenceNumber', 'status', 'createdAtIso', 'updatedAtIso',
+          'waktuLaporanWib', 'pelapor', 'verifikator', 'pleton',
+          'created_by_uid', 'worData', 'wsrData', 'whrData',
+          'isFrozen', 'frozenAtIso', 'frozenAtWib', 'frozenData', 'revisionLogs'
+        ])
+        && data.id is string && data.id == reportId
+        && data.reportType in ['WOR', 'WSR', 'WHR']
+        && data.docCode in ['PATROL', 'STRIKE', 'OCC']
+        && data.documentNumber is string && data.documentNumber.size() >= 18 && data.documentNumber.size() <= 40
+        && data.yearMonth is string && data.yearMonth.size() == 7
+        && data.sequenceNumber is number && data.sequenceNumber >= 1
+        && data.status in [
+          'Draft', 'Menunggu Verifikasi', 'Tervalidasi',
+          'Initial Report', 'Preliminary Report', 'Final Report',
+          'Selesai', 'Dalam Monitoring', 'Perlu Tindak Lanjut'
+        ]
+        && data.createdAtIso is string && data.createdAtIso.size() <= 64
+        && data.updatedAtIso is string && data.updatedAtIso.size() <= 64
+        && data.waktuLaporanWib is string && data.waktuLaporanWib.size() <= 64
+        && data.pleton is string && data.pleton.size() > 0 && data.pleton.size() <= 64
+        && data.created_by_uid is string && data.created_by_uid.size() > 0 && data.created_by_uid.size() <= 128
+        && (!('isFrozen' in data) || data.isFrozen is bool)
+        && (!('frozenAtIso' in data) || data.frozenAtIso == null || (data.frozenAtIso is string && data.frozenAtIso.size() <= 64))
+        && (!('frozenAtWib' in data) || data.frozenAtWib == null || (data.frozenAtWib is string && data.frozenAtWib.size() <= 64))
+        && (!('frozenData' in data) || data.frozenData == null || data.frozenData is map)
+        && (!('revisionLogs' in data) || (data.revisionLogs is list && data.revisionLogs.size() <= 200))
+        && data.pelapor is map
+        && data.pelapor.keys().hasAll(['uid', 'nama', 'nip', 'pleton', 'jabatan', 'peranLabel'])
+        && data.pelapor.uid is string && data.pelapor.uid.size() > 0 && data.pelapor.uid.size() <= 128
+        && data.pelapor.nama is string && data.pelapor.nama.size() > 0 && data.pelapor.nama.size() <= 160
+        && data.pelapor.nip is string && data.pelapor.nip.size() > 0 && data.pelapor.nip.size() <= 64
+        && (
+          !('verifikator' in data) || data.verifikator == null || (
+            data.verifikator is map
+            && data.verifikator.keys().hasAll(['uid', 'nama', 'nip', 'jabatan', 'verifiedAtIso', 'verifiedAtWib'])
+            && data.verifikator.uid is string && data.verifikator.uid.size() > 0 && data.verifikator.uid.size() <= 128
+            && data.verifikator.nama is string && data.verifikator.nama.size() > 0 && data.verifikator.nama.size() <= 160
+            && data.verifikator.nip is string && data.verifikator.nip.size() > 0 && data.verifikator.nip.size() <= 64
+            && data.verifikator.uid != data.pelapor.uid
+            && data.verifikator.nip != data.pelapor.nip
+          )
+        );
+    }
+
+    function isValidOfficialDocCounter(counterId, data) {
+      return isValidId(counterId)
+        && data.keys().hasAll(['id', 'docCode', 'yearMonth', 'lastSequence', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'docCode', 'yearMonth', 'lastSequence', 'updatedAt'])
+        && data.id is string && data.id == counterId
+        && data.docCode in ['PATROL', 'STRIKE', 'OCC']
+        && data.yearMonth is string && data.yearMonth.size() == 7
+        && data.lastSequence is number && data.lastSequence >= 1
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    match /official_doc_counters/{counterId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create: if (isAdmin() || isActiveAccount()) && isValidOfficialDocCounter(counterId, request.resource.data);
+      allow update: if (isAdmin() || isActiveAccount())
+        && isValidOfficialDocCounter(counterId, request.resource.data)
+        && request.resource.data.docCode == resource.data.docCode
+        && request.resource.data.yearMonth == resource.data.yearMonth
+        && request.resource.data.lastSequence >= resource.data.lastSequence;
+      allow delete: if isAdmin();
+    }
+
+    match /official_reports/{reportId} {
+      allow read: if isAdmin() || isOwner(resource.data) || samePleton(resource.data);
+      allow create: if isValidOfficialReport(reportId, request.resource.data) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.created_by_uid == request.auth.uid
+          && request.resource.data.pelapor.uid == request.auth.uid
+          && request.resource.data.pleton == userData().pleton
+          && !isFinalOfficialStatus(request.resource.data.status)
+          && request.resource.data.get('verifikator', null) == null
+        )
+      );
+      allow update: if isValidOfficialReport(reportId, request.resource.data)
+        && request.resource.data.created_by_uid == resource.data.created_by_uid
+        && request.resource.data.pelapor == resource.data.pelapor
+        && request.resource.data.documentNumber == resource.data.documentNumber
+        && request.resource.data.get('revisionLogs', []).size() >= resource.data.get('revisionLogs', []).size()
+        && (
+          isAdmin()
+          || (isSupervisor() && samePleton(resource.data) && request.resource.data.pleton == resource.data.pleton)
+          || (
+            isPetugas()
+            && isOwner(resource.data)
+            && request.resource.data.pleton == resource.data.pleton
+            && !isFinalOfficialStatus(resource.data.status)
+            && !isFinalOfficialStatus(request.resource.data.status)
+            && request.resource.data.get('verifikator', null) == resource.data.get('verifikator', null)
+            && (
+              resource.data.get('isFrozen', false) != true
+              || request.resource.data.get('revisionLogs', []).size() > resource.data.get('revisionLogs', []).size()
+            )
+          )
+        );
+      allow delete: if isAdmin() || (isActiveAccount() && isOwner(resource.data) && resource.data.status == 'Draft' && resource.data.get('isFrozen', false) != true);
+    }
+
+    // Master Species BAB 2 WHMP, Custom Species Admin Review Queue & Official Report Settings
+    function isValidMasterBurungBab2(speciesId, data) {
+      return isValidId(speciesId)
+        && data.keys().hasAll([
+          'kode', 'no_bab2', 'nama_latin', 'nama_lokal', 'likelihood',
+          'level_kemungkinan', 'konsekuensi', 'level_dampak', 'skor_risiko',
+          'kategori_risiko', 'aktif'
+        ])
+        && data.keys().hasOnly([
+          'kode', 'no_bab2', 'nama_latin', 'nama_lokal', 'likelihood',
+          'level_kemungkinan', 'konsekuensi', 'level_dampak', 'skor_risiko',
+          'kategori_risiko', 'ejaan_perlu_verifikasi', 'aktif', 'updatedAt', 'updatedBy'
+        ])
+        && data.kode is string && data.kode == speciesId && data.kode.size() <= 32
+        && data.no_bab2 is number && data.no_bab2 >= 1
+        && data.nama_latin is string && data.nama_latin.size() > 0 && data.nama_latin.size() <= 160
+        && data.nama_lokal is string && data.nama_lokal.size() > 0 && data.nama_lokal.size() <= 160
+        && data.likelihood is string && data.likelihood.size() > 0 && data.likelihood.size() <= 64
+        && data.level_kemungkinan is string && data.level_kemungkinan.size() > 0 && data.level_kemungkinan.size() <= 8
+        && data.konsekuensi is string && data.konsekuensi.size() > 0 && data.konsekuensi.size() <= 64
+        && data.level_dampak is number && data.level_dampak >= 1
+        && data.skor_risiko is number && data.skor_risiko >= 1
+        && data.kategori_risiko is string && data.kategori_risiko.size() > 0 && data.kategori_risiko.size() <= 64
+        && (!('ejaan_perlu_verifikasi' in data) || data.ejaan_perlu_verifikasi == null || (data.ejaan_perlu_verifikasi is string && data.ejaan_perlu_verifikasi.size() <= 160))
+        && data.aktif is bool
+        && (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is string && data.updatedAt.size() <= 64))
+        && (!('updatedBy' in data) || data.updatedBy == null || (data.updatedBy is string && data.updatedBy.size() <= 160));
+    }
+
+    function isValidCustomSpeciesReview(reviewId, data) {
+      return isValidId(reviewId)
+        && data.keys().hasAll([
+          'id', 'namaInput', 'namaNormalized', 'reportId', 'documentNumber',
+          'reportType', 'pelaporNama', 'pelaporNip', 'pleton', 'statusReview', 'createdAtIso'
+        ])
+        && data.keys().hasOnly([
+          'id', 'namaInput', 'namaNormalized', 'reportId', 'documentNumber',
+          'reportType', 'pelaporNama', 'pelaporNip', 'pleton', 'statusReview',
+          'catatanAdmin', 'createdAtIso', 'reviewedAtIso', 'reviewedBy'
+        ])
+        && data.id is string && data.id == reviewId
+        && data.namaInput is string && data.namaInput.size() > 0 && data.namaInput.size() <= 160
+        && data.namaNormalized is string && data.namaNormalized.size() > 0 && data.namaNormalized.size() <= 160
+        && data.reportId is string && data.reportId.size() > 0 && data.reportId.size() <= 128
+        && data.documentNumber is string && data.documentNumber.size() > 0 && data.documentNumber.size() <= 40
+        && data.reportType in ['WOR', 'WSR', 'WHR']
+        && data.pelaporNama is string && data.pelaporNama.size() > 0 && data.pelaporNama.size() <= 160
+        && data.pelaporNip is string && data.pelaporNip.size() > 0 && data.pelaporNip.size() <= 64
+        && data.pleton is string && data.pleton.size() > 0 && data.pleton.size() <= 64
+        && data.statusReview in ['Menunggu review admin', 'Disetujui', 'Ditolak']
+        && data.createdAtIso is string && data.createdAtIso.size() > 0 && data.createdAtIso.size() <= 64
+        && (!('catatanAdmin' in data) || data.catatanAdmin == null || (data.catatanAdmin is string && data.catatanAdmin.size() <= 500))
+        && (!('reviewedAtIso' in data) || data.reviewedAtIso == null || (data.reviewedAtIso is string && data.reviewedAtIso.size() <= 64))
+        && (!('reviewedBy' in data) || data.reviewedBy == null || (data.reviewedBy is string && data.reviewedBy.size() <= 160));
+    }
+
+    function isValidOfficialReportSettings(configId, data) {
+      return isValidId(configId)
+        && data.keys().hasAll(['id', 'weatherExpiryMinutes', 'worPeriodicIntervalMinutes'])
+        && data.keys().hasOnly(['id', 'weatherExpiryMinutes', 'worPeriodicIntervalMinutes', 'updatedAtIso', 'updatedBy'])
+        && data.id is string && data.id == configId && data.id.size() <= 64
+        && data.weatherExpiryMinutes is number && data.weatherExpiryMinutes >= 5 && data.weatherExpiryMinutes <= 720
+        && data.worPeriodicIntervalMinutes is number && data.worPeriodicIntervalMinutes >= 5 && data.worPeriodicIntervalMinutes <= 240
+        && (!('updatedAtIso' in data) || data.updatedAtIso == null || (data.updatedAtIso is string && data.updatedAtIso.size() <= 64))
+        && (!('updatedBy' in data) || data.updatedBy == null || (data.updatedBy is string && data.updatedBy.size() <= 160));
+    }
+
+    match /master_burung_bab2/{speciesId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if isAdmin() && isValidMasterBurungBab2(speciesId, request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /custom_species_reviews/{reviewId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create: if isValidCustomSpeciesReview(reviewId, request.resource.data) && (
+        isAdmin() || (
+          isActiveAccount()
+          && request.resource.data.pleton == userData().pleton
+          && request.resource.data.statusReview == 'Menunggu review admin'
+        )
+      );
+      allow update: if isAdmin() && isValidCustomSpeciesReview(reviewId, request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /official_report_settings/{configId} {
+      allow read: if isAdmin() || isActiveAccount();
+      allow create, update: if isAdmin() && isValidOfficialReportSettings(configId, request.resource.data);
+      allow delete: if isAdmin();
+    }
+  }
+}

@@ -1,0 +1,567 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "User Account Profile & RBAC",
+      "description": "Profil akun personel WHU berbasis NIK yang dikelola Administrator untuk gerbang login dan RBAC",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "officerId": { "type": "string" },
+        "nik": { "type": "string" },
+        "nama": { "type": "string" },
+        "pleton": { "type": "string" },
+        "jabatan": { "type": "string" },
+        "role": { "type": "string", "enum": ["petugas", "supervisor", "admin"] },
+        "accountStatus": { "type": "string", "enum": ["belum_diaktifkan", "aktif", "nonaktif", "terkunci"] },
+        "mustChangePassword": { "type": "boolean" },
+        "initialPasswordSetAt": { "type": "string" },
+        "passwordChangedAt": { "type": "string" },
+        "lastLoginAt": { "type": "string" },
+        "failedLoginAttempts": { "type": "number" },
+        "lockedUntil": { "type": "string" },
+        "email": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "nik", "nama", "pleton", "role", "accountStatus", "mustChangePassword"]
+    },
+    "StaffDirectory": {
+      "title": "Staff Directory (Non-PII)",
+      "description": "Daftar nama personel dan pleton tanpa NIK/email untuk dropdown formulir operasional",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nama": { "type": "string" },
+        "pleton": { "type": "string" },
+        "jabatan": { "type": "string" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "nama", "pleton", "isActive"]
+    },
+    "LogHarian": {
+      "title": "Log Harian",
+      "description": "Catatan log harian operasional pemantauan satwa liar",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tanggal": { "type": "string" },
+        "pukul": { "type": "string" },
+        "lokasi": { "type": "string" },
+        "jenis_satwa": { "type": "string" },
+        "jumlah": { "type": "number" },
+        "kondisi_cuaca": { "type": "string" },
+        "tindakan": { "type": "string" },
+        "petugas": { "type": "string" },
+        "pleton": { "type": "string" },
+        "status": { "type": "string" },
+        "created_by_uid": { "type": "string" },
+        "created_by_nama": { "type": "string" },
+        "verified_by_nama": { "type": "string" },
+        "verified_at": { "type": "string" },
+        "lampiran": { "type": "string" },
+        "lampiran_nama": { "type": "string" },
+        "lampiran_tipe": { "type": "string" }
+      },
+      "required": ["id", "tanggal"]
+    },
+    "PelumpuhanRelokasi": {
+      "title": "Pelumpuhan & Relokasi",
+      "description": "Catatan tindakan pelumpuhan atau relokasi satwa",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tanggal": { "type": "string" },
+        "lokasi": { "type": "string" },
+        "jenis_satwa": { "type": "string" },
+        "tindakan": { "type": "string" },
+        "pleton": { "type": "string" },
+        "status": { "type": "string" },
+        "created_by_uid": { "type": "string" },
+        "created_by_nama": { "type": "string" },
+        "verified_by_nama": { "type": "string" },
+        "verified_at": { "type": "string" },
+        "lampiran": { "type": "string" },
+        "lampiran_nama": { "type": "string" },
+        "lampiran_tipe": { "type": "string" }
+      },
+      "required": ["id", "tanggal"]
+    },
+    "WildlifeStrike": {
+      "title": "Wildlife Strike Record",
+      "description": "Laporan kejadian tabrakan satwa liar (Wildlife Strike)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nomor_laporan": { "type": "string" },
+        "tanggal": { "type": "string" },
+        "jenis_satwa": { "type": "string" },
+        "pleton": { "type": "string" },
+        "status": { "type": "string" },
+        "created_by_uid": { "type": "string" },
+        "created_by_nama": { "type": "string" },
+        "verified_by_nama": { "type": "string" },
+        "verified_at": { "type": "string" },
+        "lampiran": { "type": "string" },
+        "lampiran_nama": { "type": "string" },
+        "lampiran_tipe": { "type": "string" }
+      },
+      "required": ["id", "tanggal"]
+    },
+    "WildlifeOccurrence": {
+      "title": "Wildlife Occurrence Record",
+      "description": "Laporan potensi bahaya satwa liar",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nomor_laporan": { "type": "string" },
+        "tanggal": { "type": "string" },
+        "lokasi": { "type": "string" },
+        "pleton": { "type": "string" },
+        "status": { "type": "string" },
+        "created_by_uid": { "type": "string" },
+        "created_by_nama": { "type": "string" },
+        "verified_by_nama": { "type": "string" },
+        "verified_at": { "type": "string" },
+        "lampiran": { "type": "string" },
+        "lampiran_nama": { "type": "string" },
+        "lampiran_tipe": { "type": "string" }
+      },
+      "required": ["id", "tanggal"]
+    },
+    "HabitatManagement": {
+      "title": "Habitat Management Record",
+      "description": "Catatan pengelolaan habitat sisi udara, genangan air, dan sarang satwa",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nomor": { "type": "string" },
+        "tanggal": { "type": "string" },
+        "lokasi": { "type": "string" },
+        "luas": { "type": "string" },
+        "dokumentasi": { "type": "string" },
+        "personel": { "type": "string" },
+        "pleton": { "type": "string" },
+        "status": { "type": "string" },
+        "created_by_uid": { "type": "string" },
+        "created_by_nama": { "type": "string" },
+        "verified_by_nama": { "type": "string" },
+        "verified_at": { "type": "string" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "kategori": { "type": "string" },
+        "kondisi": { "type": "string" },
+        "lampiran": { "type": "string" },
+        "lampiran_nama": { "type": "string" },
+        "lampiran_tipe": { "type": "string" }
+      },
+      "required": ["id", "tanggal"]
+    },
+    "PopulasiBurung": {
+      "title": "Populasi Burung Record",
+      "description": "Catatan harian populasi satwa liar (peak count per jenis)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tanggal": { "type": "string" }
+      },
+      "required": ["id", "tanggal"]
+    },
+    "Petugas": {
+      "title": "Petugas Wildlife",
+      "description": "Daftar personil unit wildlife hazard & akun NIK (khusus Administrator)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nama": { "type": "string" },
+        "nik": { "type": "string" },
+        "nip": { "type": "string" },
+        "pleton": { "type": "string" },
+        "jabatan": { "type": "string" },
+        "role": { "type": "string", "enum": ["petugas", "supervisor", "admin"] },
+        "accountStatus": { "type": "string", "enum": ["belum_diaktifkan", "aktif", "nonaktif", "terkunci"] },
+        "uid": { "type": "string" },
+        "lastLoginAt": { "type": "string" },
+        "mustChangePassword": { "type": "boolean" },
+        "initialPasswordSetAt": { "type": "string" },
+        "lockedUntil": { "type": "string" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "nama"]
+    },
+    "AuditLog": {
+      "title": "Audit Log Keamanan",
+      "description": "Catatan log audit aktivitas pengguna dan keamanan autentikasi",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "action": { "type": "string" },
+        "module": { "type": "string" },
+        "recordId": { "type": "string" },
+        "recordSummary": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userName": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "deviceInfo": { "type": "string" },
+        "syncStatus": { "type": "string" }
+      },
+      "required": ["id", "timestamp", "action", "module", "recordId"]
+    },
+    "KkopSurface": {
+      "title": "KKOP Surface Geometry & Height Limit",
+      "description": "Permukaan KKOP Bandara Soekarno-Hatta (CGK) resmi dengan geometri WGS84 dan batas ketinggian",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "jenis_kawasan": { "type": "string" },
+        "runway_terkait": { "type": "array", "items": { "type": "string" } },
+        "geometry": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string" },
+            "crs": { "type": "string" },
+            "rings": { "type": "array" }
+          }
+        },
+        "batas_ketinggian": {
+          "type": "object",
+          "properties": {
+            "nilai": { "type": "number" },
+            "satuan": { "type": "string" },
+            "datum_acuan": { "type": "string" }
+          }
+        },
+        "sumber_dokumen": {
+          "type": "object",
+          "properties": {
+            "nomor": { "type": "string" },
+            "tanggal": { "type": "string" },
+            "judul": { "type": "string" }
+          }
+        },
+        "versi": { "type": "string" },
+        "aktif": { "type": "boolean" },
+        "updated_at": { "type": "string" },
+        "updated_by": { "type": "string" }
+      },
+      "required": ["id", "jenis_kawasan", "runway_terkait", "geometry", "batas_ketinggian", "sumber_dokumen", "versi", "aktif"]
+    },
+    "KkopSurfaceTypeConfig": {
+      "title": "KKOP Surface Type Configuration",
+      "description": "Konfigurasi jenis kawasan KKOP (nama, warna, pola arsir, status aktif) yang dikelola Administrator",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "kode": { "type": "string" },
+        "nama": { "type": "string" },
+        "deskripsi": { "type": "string" },
+        "warna": { "type": "string" },
+        "pola_arsir": { "type": "string" },
+        "aktif": { "type": "boolean" },
+        "urutan": { "type": "number" }
+      },
+      "required": ["id", "kode", "nama", "warna", "pola_arsir", "aktif"]
+    },
+    "KkopVersionRecord": {
+      "title": "KKOP Version Audit History",
+      "description": "Riwayat perubahan versi data resmi dan konfigurasi KKOP (siapa, kapan, versi lama, versi baru)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "versi_baru": { "type": "string" },
+        "versi_lama": { "type": "string" },
+        "diubah_oleh": { "type": "string" },
+        "diubah_pada": { "type": "string" },
+        "sumber_dokumen": { "type": "object" },
+        "jumlah_permukaan": { "type": "number" },
+        "catatan": { "type": "string" },
+        "action": { "type": "string" }
+      },
+      "required": ["id", "versi_baru", "diubah_oleh", "diubah_pada", "action"]
+    },
+    "WeatherObservation": {
+      "title": "WIII Weather Observation",
+      "description": "Data historis observasi meteorologi Bandara Soekarno-Hatta (WIII / CGK) dengan timestamp WIB",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "icao": { "type": "string" },
+        "iata": { "type": "string" },
+        "airportName": { "type": "string" },
+        "location": { "type": "string" },
+        "timezone": { "type": "string" },
+        "timestampIso": { "type": "string" },
+        "observedAtWib": { "type": "string" },
+        "fetchedAtIso": { "type": "string" },
+        "fetchedAtWib": { "type": "string" },
+        "temperatureC": { "type": "number" },
+        "humidityPct": { "type": "number" },
+        "windSpeedKt": { "type": "number" },
+        "windDirectionDeg": { "type": "number" },
+        "windDirectionCardinal": { "type": "string" },
+        "windGustKt": { "type": "number" },
+        "rainfallMm": { "type": "number" },
+        "visibilityM": { "type": "number" },
+        "visibilityKm": { "type": "number" },
+        "cloudCoveragePct": { "type": "number" },
+        "cloudOktas": { "type": "number" },
+        "pressureHpa": { "type": "number" },
+        "weatherCondition": { "type": "string" },
+        "weatherDescriptionId": { "type": "string" },
+        "thunderstorm": { "type": "boolean" },
+        "source": { "type": "string" },
+        "sourceDetail": { "type": "string" },
+        "connectionStatus": { "type": "string" }
+      },
+      "required": ["id", "icao", "iata", "timezone", "timestampIso", "source", "thunderstorm"]
+    },
+    "WeatherAlertThresholdConfig": {
+      "title": "Weather Alert Threshold Config",
+      "description": "Konfigurasi ambang batas peringatan cuaca-satwa WIII yang divalidasi oleh Administrator",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "windSpeedWarningKt": { "type": "number" },
+        "windSpeedAlertKt": { "type": "number" },
+        "windGustWarningKt": { "type": "number" },
+        "windGustAlertKt": { "type": "number" },
+        "rainfallWarningMm": { "type": "number" },
+        "rainfallAlertMm": { "type": "number" },
+        "visibilityWarningM": { "type": "number" },
+        "visibilityAlertM": { "type": "number" },
+        "tempHighWarningC": { "type": "number" },
+        "tempHighAlertC": { "type": "number" },
+        "humidityHighWarningPct": { "type": "number" },
+        "thunderstormAlert": { "type": "boolean" },
+        "isValidated": { "type": "boolean" },
+        "validatedByAdmin": { "type": "string" },
+        "validatedAt": { "type": "string" },
+        "sopReference": { "type": "string" },
+        "notes": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "isValidated", "validatedByAdmin", "sopReference", "updatedAt"]
+    },
+    "OperationalZonePolygon": {
+      "title": "Operational Zone Polygon (Zona 1-6)",
+      "description": "Poligon resmi 6 Zona Operasional WHU CGK berbasis WGS84 yang diunggah Administrator",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "zone_id": { "type": "string" },
+        "zone_name": { "type": "string" },
+        "operational_category": { "type": "string" },
+        "geometry": { "type": "object" },
+        "sumber_dokumen": { "type": "object" },
+        "versi": { "type": "string" },
+        "aktif": { "type": "boolean" }
+      },
+      "required": ["id", "zone_id", "zone_name", "operational_category", "geometry", "sumber_dokumen", "versi", "aktif"]
+    },
+    "OperationalZoneVersionRecord": {
+      "title": "Operational Zone Version Audit",
+      "description": "Riwayat perubahan versi poligon resmi 6 Zona Operasional CGK",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "versi_baru": { "type": "string" },
+        "versi_lama": { "type": "string" },
+        "diubah_oleh": { "type": "string" },
+        "diubah_pada": { "type": "string" },
+        "jumlah_zona": { "type": "number" },
+        "action": { "type": "string" }
+      },
+      "required": ["id", "versi_baru", "diubah_oleh", "diubah_pada", "jumlah_zona", "action"]
+    },
+    "OfficialReportDocument": {
+      "title": "Official WHU Report (WOR / WSR / WHR)",
+      "description": "Dokumen resmi A4 WHU (WOR, WSR, WHR) dengan penomoran berurutan bulanan dan verifikasi Department Head anti-self-approval",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "reportType": { "type": "string", "enum": ["WOR", "WSR", "WHR"] },
+        "docCode": { "type": "string", "enum": ["PATROL", "STRIKE", "OCC"] },
+        "documentNumber": { "type": "string", "maxLength": 40 },
+        "yearMonth": { "type": "string", "maxLength": 7 },
+        "sequenceNumber": { "type": "number" },
+        "status": { "type": "string" },
+        "createdAtIso": { "type": "string" },
+        "updatedAtIso": { "type": "string" },
+        "waktuLaporanWib": { "type": "string" },
+        "pelapor": { "type": "object" },
+        "verifikator": { "type": "object" },
+        "pleton": { "type": "string", "maxLength": 64 },
+        "created_by_uid": { "type": "string", "maxLength": 128 },
+        "worData": { "type": "object" },
+        "wsrData": { "type": "object" },
+        "whrData": { "type": "object" },
+        "isFrozen": { "type": "boolean" },
+        "frozenAtIso": { "type": "string" },
+        "frozenAtWib": { "type": "string" },
+        "frozenData": { "type": "object" },
+        "revisionLogs": { "type": "array" }
+      },
+      "required": ["id", "reportType", "docCode", "documentNumber", "yearMonth", "sequenceNumber", "status", "createdAtIso", "updatedAtIso", "waktuLaporanWib", "pelapor", "pleton", "created_by_uid"]
+    },
+    "OfficialDocCounter": {
+      "title": "Official Document Monthly Counter",
+      "description": "Penghitung nomor urut dokumen resmi WHU per kode laporan per bulan",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "docCode": { "type": "string", "enum": ["PATROL", "STRIKE", "OCC"] },
+        "yearMonth": { "type": "string", "maxLength": 7 },
+        "lastSequence": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "docCode", "yearMonth", "lastSequence", "updatedAt"]
+    },
+    "MasterBurungBab2": {
+      "title": "Master Tabel Spesies Burung BAB 2 WHMP",
+      "description": "Daftar resmi 60 spesies burung BAB 2 WHMP Bandara Soekarno-Hatta (kelola Administrator)",
+      "type": "object",
+      "properties": {
+        "kode": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "no_bab2": { "type": "number" },
+        "nama_latin": { "type": "string", "maxLength": 160 },
+        "nama_lokal": { "type": "string", "maxLength": 160 },
+        "likelihood": { "type": "string", "maxLength": 64 },
+        "level_kemungkinan": { "type": "string", "maxLength": 8 },
+        "konsekuensi": { "type": "string", "maxLength": 64 },
+        "level_dampak": { "type": "number" },
+        "skor_risiko": { "type": "number" },
+        "kategori_risiko": { "type": "string", "maxLength": 64 },
+        "ejaan_perlu_verifikasi": { "type": "string", "maxLength": 160 },
+        "aktif": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["kode", "no_bab2", "nama_latin", "nama_lokal", "likelihood", "level_kemungkinan", "konsekuensi", "level_dampak", "skor_risiko", "kategori_risiko", "aktif"]
+    },
+    "CustomSpeciesReview": {
+      "title": "Antrean Review Spesies Lainnya",
+      "description": "Usulan spesies di luar daftar BAB 2 yang diinput petugas lapangan untuk review Administrator",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "namaInput": { "type": "string", "maxLength": 160 },
+        "namaNormalized": { "type": "string", "maxLength": 160 },
+        "reportId": { "type": "string", "maxLength": 128 },
+        "documentNumber": { "type": "string", "maxLength": 40 },
+        "reportType": { "type": "string", "enum": ["WOR", "WSR", "WHR"] },
+        "pelaporNama": { "type": "string", "maxLength": 160 },
+        "pelaporNip": { "type": "string", "maxLength": 64 },
+        "pleton": { "type": "string", "maxLength": 64 },
+        "statusReview": { "type": "string", "enum": ["Menunggu review admin", "Disetujui", "Ditolak"] },
+        "catatanAdmin": { "type": "string", "maxLength": 500 },
+        "createdAtIso": { "type": "string", "maxLength": 64 },
+        "reviewedAtIso": { "type": "string", "maxLength": 64 },
+        "reviewedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "namaInput", "namaNormalized", "reportId", "documentNumber", "reportType", "pelaporNama", "pelaporNip", "pleton", "statusReview", "createdAtIso"]
+    },
+    "OfficialReportSettings": {
+      "title": "Pengaturan Laporan Resmi WHU",
+      "description": "Konfigurasi masa berlaku cuaca dan interval pengambilan cuaca periodik WOR oleh Administrator",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "weatherExpiryMinutes": { "type": "number" },
+        "worPeriodicIntervalMinutes": { "type": "number" },
+        "updatedAtIso": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "weatherExpiryMinutes", "worPeriodicIntervalMinutes"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Koleksi akun login & peran personel WHU (allowlist berbasis NIK)"
+    },
+    "/staff_directory/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffDirectory" },
+      "description": "Direktori nama & pleton personel tanpa PII (dapat dibaca seluruh personel aktif)"
+    },
+    "/harian/{recordId}": {
+      "schema": { "$ref": "#/entities/LogHarian" },
+      "description": "Koleksi log harian satwa liar"
+    },
+    "/pelumpuhan/{recordId}": {
+      "schema": { "$ref": "#/entities/PelumpuhanRelokasi" },
+      "description": "Koleksi tindakan pelumpuhan dan relokasi"
+    },
+    "/strike/{recordId}": {
+      "schema": { "$ref": "#/entities/WildlifeStrike" },
+      "description": "Koleksi laporan kejadian wildlife strike"
+    },
+    "/occurrence/{recordId}": {
+      "schema": { "$ref": "#/entities/WildlifeOccurrence" },
+      "description": "Koleksi laporan potensi bahaya wildlife occurrence"
+    },
+    "/habitat/{recordId}": {
+      "schema": { "$ref": "#/entities/HabitatManagement" },
+      "description": "Koleksi kegiatan pengelolaan habitat"
+    },
+    "/populasi/{recordId}": {
+      "schema": { "$ref": "#/entities/PopulasiBurung" },
+      "description": "Koleksi data populasi satwa liar harian"
+    },
+    "/officers/{officerId}": {
+      "schema": { "$ref": "#/entities/Petugas" },
+      "description": "Daftar personil tim wildlife hazard & akun NIK (khusus Administrator)"
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Koleksi audit log aktivitas pengguna untuk pelacakan keamanan sistem"
+    },
+    "/kkop_surfaces/{surfaceId}": {
+      "schema": { "$ref": "#/entities/KkopSurface" },
+      "description": "Koleksi permukaan resmi KKOP Bandara Soekarno-Hatta (CGK)"
+    },
+    "/kkop_configs/{configId}": {
+      "schema": { "$ref": "#/entities/KkopSurfaceTypeConfig" },
+      "description": "Konfigurasi jenis kawasan KKOP yang dapat diubah Administrator"
+    },
+    "/kkop_versions/{versionId}": {
+      "schema": { "$ref": "#/entities/KkopVersionRecord" },
+      "description": "Riwayat perubahan versi data KKOP (immutable log)"
+    },
+    "/weather_observations/{obsId}": {
+      "schema": { "$ref": "#/entities/WeatherObservation" },
+      "description": "Arsip historis data cuaca aktual Bandara Soekarno-Hatta (WIII)"
+    },
+    "/weather_alert_thresholds/{configId}": {
+      "schema": { "$ref": "#/entities/WeatherAlertThresholdConfig" },
+      "description": "Konfigurasi threshold alert cuaca-satwa yang divalidasi Administrator"
+    },
+    "/operational_zone_polygons/{polygonId}": {
+      "schema": { "$ref": "#/entities/OperationalZonePolygon" },
+      "description": "Koleksi poligon resmi 6 Zona Operasional Bandara Soekarno-Hatta (CGK)"
+    },
+    "/operational_zone_versions/{versionId}": {
+      "schema": { "$ref": "#/entities/OperationalZoneVersionRecord" },
+      "description": "Riwayat versi poligon 6 Zona Operasional (immutable log)"
+    },
+    "/official_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/OfficialReportDocument" },
+      "description": "Dokumen laporan resmi WHU (WOR / WSR / WHR) dengan alur verifikasi Dept Head & pembekuan data"
+    },
+    "/official_doc_counters/{counterId}": {
+      "schema": { "$ref": "#/entities/OfficialDocCounter" },
+      "description": "Penghitung nomor urut resmi bulanan per kode dokumen (PATROL/STRIKE/OCC)"
+    },
+    "/master_burung_bab2/{speciesId}": {
+      "schema": { "$ref": "#/entities/MasterBurungBab2" },
+      "description": "Master daftar spesies burung BAB 2 WHMP CGK (kelola Administrator)"
+    },
+    "/custom_species_reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/CustomSpeciesReview" },
+      "description": "Antrean review spesies non-BAB 2 yang diinput petugas lapangan"
+    },
+    "/official_report_settings/{configId}": {
+      "schema": { "$ref": "#/entities/OfficialReportSettings" },
+      "description": "Pengaturan masa berlaku cuaca dan interval pengambilan cuaca periodik WOR"
+    }
+  }
+}

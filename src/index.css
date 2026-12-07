@@ -1,0 +1,231 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    /* InJourney & InJourney Airports Brand Identity */
+    --brand-red: #F26657;
+    --brand-orange: #FCB040;
+    --brand-turquoise: #79CDD0;
+    --brand-green: #A2C02F;
+
+    /* Light Corporate Color System */
+    --brand-primary: #79CDD0;
+    --brand-primary-dark: #0E6B6E; /* Accessible high-contrast turquoise text */
+    --brand-secondary: #FCB040;
+    --brand-accent: #79CDD0;
+
+    --bg-page: #F5F7F9;
+    --bg-sidebar: #FFFFFF;
+    --bg-header: #FFFFFF;
+    --bg-card: #FFFFFF;
+    --border-subtle: #E5E7EB;
+    --text-primary: #263238;
+    --text-secondary: #64748B;
+
+    /* Soft Corporate Tints */
+    --soft-turquoise: #E8F7F7;
+    --soft-orange: #FFF4E5;
+    --soft-red: #FFF0EE;
+    --soft-green: #F2F7E8;
+
+    /* Aviation & Operational Status Colors */
+    --color-strike: #F26657;       /* Wildlife Strike / Critical */
+    --color-occurrence: #FCB040;   /* Hazard / WHR Warning */
+    --color-safe: #A2C02F;         /* Mitigasi Berhasil / Safe */
+    --color-wor: #79CDD0;          /* Observasi / Monitoring */
+    --color-ai: #79CDD0;           /* Primary Action / AI */
+
+    --shadow-corporate: 0 2px 10px -2px rgba(38, 50, 56, 0.06);
+  }
+
+  .dark {
+    --brand-primary: #79CDD0;
+    --brand-primary-dark: #79CDD0;
+    --brand-secondary: #FCB040;
+    --brand-accent: #79CDD0;
+    --bg-page: #0F172A;
+    --bg-sidebar: #162032;
+    --bg-header: #162032;
+    --bg-card: #1E293B;
+    --border-subtle: #334155;
+    --text-primary: #F1F5F9;
+    --text-secondary: #94A3B8;
+    --soft-turquoise: rgba(121, 205, 208, 0.14);
+    --soft-orange: rgba(252, 176, 64, 0.14);
+    --soft-red: rgba(242, 102, 87, 0.14);
+    --soft-green: rgba(162, 192, 47, 0.14);
+    --color-strike: #F26657;
+    --color-occurrence: #FCB040;
+    --color-safe: #A2C02F;
+    --color-wor: #79CDD0;
+    --color-ai: #79CDD0;
+  }
+
+  html, body {
+    height: 100%;
+    height: 100dvh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    font-family: 'Inter', Arial, -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, .font-heading {
+    font-family: 'Poppins', 'Inter', Arial, sans-serif;
+  }
+
+  #root {
+    height: 100%;
+    height: 100dvh;
+    width: 100%;
+    overflow: hidden;
+  }
+}
+
+.corporate-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  box-shadow: var(--shadow-corporate);
+}
+
+.corporate-table-header {
+  background-color: var(--soft-turquoise);
+  color: var(--text-primary);
+}
+
+
+/* 
+ * PRINT STYLESHEET
+ * Dioptimalkan untuk cetak dokumen resmi A4 standar ICAO Doc 9137 Part 3.
+ * Menjamin isolasi sempurna modal cetak, menghilangkan seluruh UI web luar,
+ * dan memastikan dialog window.print() merender seluruh dokumen tanpa terpotong.
+ */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm 10mm 12mm 10mm;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 100% !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Sembunyikan elemen latar belakang layar dan navigation saat modal print aktif */
+  body:has(#print-report-modal-root) > #root > div > *:not(#print-report-modal-root),
+  body.printing-modal-open > #root > div > *:not(#print-report-modal-root),
+  body.printing-modal-open nav,
+  body.printing-modal-open header,
+  body.printing-modal-open aside,
+  #main-header,
+  #main-sidebar,
+  aside,
+  nav,
+  header,
+  .print\:hidden,
+  [data-print-hidden="true"] {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  /* Reset container overlay modal cetak */
+  #print-report-modal-root,
+  .print-modal-overlay {
+    position: static !important;
+    inset: auto !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    min-height: 100% !important;
+    overflow: visible !important;
+    background: transparent !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    display: block !important;
+    box-shadow: none !important;
+  }
+
+  /* Reset modal box */
+  .print-modal-container {
+    position: static !important;
+    max-height: none !important;
+    height: auto !important;
+    overflow: visible !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    display: block !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+  }
+
+  /* Reset body dokumen cetak */
+  #print-container,
+  #print-report-content,
+  .print-container,
+  .print-document-body {
+    position: static !important;
+    overflow: visible !important;
+    max-height: none !important;
+    height: auto !important;
+    width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    display: block !important;
+    color: #000000 !important;
+  }
+
+  /* Mencegah pemotongan canggung di tengah tabel atau kartu info */
+  .break-inside-avoid,
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .break-before-page,
+  .print-page-break {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+
+  /* Pastikan seluruh warna, background kartu, badge, dan grafik SVG tetap tajam pada cetak PDF */
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Chart styling adjustments in print */
+  svg {
+    max-width: 100% !important;
+    overflow: visible !important;
+  }
+
+  table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+}

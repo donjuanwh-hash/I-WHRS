@@ -1,0 +1,10 @@
+{
+  "name": "Remix Wildlife Hazard Management System",
+  "description": "Aplikasi Pelaporan Harian dan Bulanan Unit Wildlife Hazard Bandara dengan Cetak PDF Berita Acara & Laporan Per Kegiatan berpenomoran terurut dan validasi atas nama petugas berdinas, Generator Draft Laporan Bulanan JSON 12 Bab Siap Integrasi Word/PDF, Ringkasan Eksekutif Bulanan ICAO Doc 9137, Analisis Korelasi Cuaca, Analisis Tren AI Gemini, dan sinkronisasi Cloud Firestore.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
