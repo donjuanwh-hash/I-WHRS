@@ -33,6 +33,7 @@ import {
   renderWorOfficial2PageHtml,
 } from '../utils/worObservationEngine';
 import { resolveWorSequentialNumberForHarian } from '../utils/pageExportHandler';
+import { getWildlifeLogoUrl, waitForIframeImagesAndPrint } from '../utils/wildlifeLogo';
 
 interface SingleActivityPdfModalProps {
   isOpen: boolean;
@@ -106,14 +107,12 @@ export const SingleActivityPdfModal: React.FC<SingleActivityPdfModalProps> = ({
         })
       : null;
 
-  const previewLogoUrl = '/assets/aistudio/Logo_WHMS_dengan_Siluet_Satwa_liar-dikompresi_98931e87.jpg';
+  const previewLogoUrl = getWildlifeLogoUrl();
   const worPreviewHtml = worViewModel ? renderWorOfficial2PageHtml(worViewModel, previewLogoUrl) : '';
 
   const handlePrint = () => {
     if (moduleKey === 'harian' && worViewModel) {
-      const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      const absoluteLogoUrl = `${origin}${previewLogoUrl}`;
-      const printPagesHtml = renderWorOfficial2PageHtml(worViewModel, absoluteLogoUrl);
+      const printPagesHtml = renderWorOfficial2PageHtml(worViewModel, getWildlifeLogoUrl());
       const printTitle = `${docNumber.replace(/[/\\]/g, '_')}_${record.tanggal || 'WOR'}`;
 
       const existingFrame = document.getElementById('print-service-iframe') as HTMLIFrameElement | null;
@@ -176,18 +175,7 @@ export const SingleActivityPdfModal: React.FC<SingleActivityPdfModalProps> = ({
       `);
       doc.close();
 
-      iframe.onload = () => {
-        setTimeout(() => {
-          try {
-            iframe.contentWindow?.focus();
-            iframe.contentWindow?.print();
-          } catch (err) {
-            console.error('WOR single PDF print error:', err);
-            window.print();
-          }
-          setTimeout(() => iframe.remove(), 3500);
-        }, 250);
-      };
+      waitForIframeImagesAndPrint(iframe, () => window.print(), 220);
       return;
     }
 
@@ -330,10 +318,11 @@ Status Validasi: TERVALIDASI RESMI SAAT DINAS`;
             <div className="border-b-2 border-slate-900 pb-3">
               <div className="flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3.5">
-                  <div className="w-14 h-14 rounded-lg bg-slate-900 text-amber-400 flex flex-col items-center justify-center font-black border border-slate-800 flex-shrink-0">
-                    <span className="text-base tracking-tighter">CGK</span>
-                    <span className="text-[9px] tracking-widest text-white -mt-1">ARFF</span>
-                  </div>
+                  <img
+                    src={previewLogoUrl}
+                    alt="Logo WHMS Wildlife Hazard CGK"
+                    className="w-14 h-14 rounded-lg object-contain bg-white p-0.5 border border-slate-300 flex-shrink-0"
+                  />
                   <div>
                     <h1 className="text-sm sm:text-base font-black tracking-tight text-slate-900 uppercase">
                       PT Angkasa Pura Indonesia

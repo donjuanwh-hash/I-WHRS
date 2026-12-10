@@ -73,6 +73,7 @@ import {
   OperationalZonePolygon,
   UserAccountProfile,
   UserRole,
+  DinasAktifSummary,
 } from '../types';
 import { buildReportKkopMetadata, resolveActiveKkopVersion } from '../utils/kkopGeo';
 import {
@@ -152,6 +153,9 @@ interface GenericModuleViewProps {
   // 6 Zona Operasional CGK
   operationalZonePolygons?: OperationalZonePolygon[];
   onOpenZoneAdmin?: () => void;
+  // Server WIB & Dinas Aktif
+  dinasAktif?: DinasAktifSummary | null;
+  serverEpochOffsetMs?: number;
 }
 
 export const GenericModuleView: React.FC<GenericModuleViewProps> = ({
@@ -178,6 +182,8 @@ export const GenericModuleView: React.FC<GenericModuleViewProps> = ({
   kkopCachedAt = null,
   onLazyLoadKkop,
   onOpenKkopAdmin,
+  dinasAktif = null,
+  serverEpochOffsetMs = 0,
   operationalZonePolygons = [],
   onOpenZoneAdmin,
 }) => {
@@ -395,10 +401,28 @@ export const GenericModuleView: React.FC<GenericModuleViewProps> = ({
   };
 
   const handleOpenAdd = () => {
-    const today = new Date().toISOString().slice(0, 10);
-    const nowTime = new Date().toTimeString().slice(0, 5);
-    const defaultPleton = currentUserProfile?.pleton || 'Pleton Alpha';
+    const serverDate = new Date(Date.now() + serverEpochOffsetMs);
+    const wibParts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(serverDate);
+    const getWib = (t: string) => wibParts.find((p) => p.type === t)?.value || '';
+    const today = dinasAktif?.tanggalDinas || `${getWib('year')}-${getWib('month')}-${getWib('day')}`;
+    const hh = getWib('hour') === '24' ? '00' : getWib('hour');
+    const nowTime = `${hh}:${getWib('minute')}`;
+    const defaultPleton = dinasAktif?.pletonBertugas || currentUserProfile?.pleton || 'Pleton Alpha';
     const defaultOfficerName = currentUserProfile?.nama || 'Tim Wildlife Hazard';
+    const activeShiftFull: ShiftType =
+      dinasAktif?.shiftAktif === 'Dinas Malam'
+        ? 'Dinas Malam 20.00 - 08.00'
+        : dinasAktif?.shiftAktif === 'Dinas Pagi'
+        ? 'Dinas Pagi 08.00 - 20.00'
+        : (suggestWorShiftFromTime(nowTime).fullShift as ShiftType);
 
     let base: any = {
       id: '',
@@ -418,14 +442,13 @@ export const GenericModuleView: React.FC<GenericModuleViewProps> = ({
     };
 
     if (moduleKey === 'harian') {
-      const suggestedShift = suggestWorShiftFromTime(nowTime).fullShift;
       base = {
         ...base,
         nomor: generateAutoNumber('WLH', records, today),
         waktu_mulai: nowTime,
         waktu_selesai: '',
         durasi_menit: null,
-        shift: suggestedShift as ShiftType,
+        shift: activeShiftFull,
         jenis_patroli: 'Patroli Awal' as JenisPatroli,
         cuaca: '',
         suhu: '',
@@ -474,7 +497,7 @@ export const GenericModuleView: React.FC<GenericModuleViewProps> = ({
       base = {
         ...base,
         nomor: generateAutoNumber('WLL', records, today),
-        shift: 'Dinas Pagi 08.00 - 20.00' as ShiftType,
+        shift: activeShiftFull,
         jenis_patroli: 'Patroli Awal' as JenisPatroli,
         lokasi: 'Drainase Perimeter Runway 25L',
         jenis_satwa: 'BIAWAK (1 ekor)',

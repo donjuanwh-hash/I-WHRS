@@ -105,7 +105,7 @@ export const OfficerSelector: React.FC<OfficerSelectorProps> = ({
     onChange('');
   };
 
-  // Helper to format the result string: e.g. "[Pleton Alpha] Bambang Sutedjo, Andi Pratama"
+  // Helper to format the result string: e.g. "[Pleton Alpha] Nama Personel 1, Nama Personel 2"
   const applySelection = (namesSet: Set<string>, contextPleton?: string) => {
     if (namesSet.size === 0) {
       onChange('');
@@ -280,9 +280,16 @@ export const OfficerSelector: React.FC<OfficerSelectorProps> = ({
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-1">
                       <span className="truncate text-xs">{off.nama}</span>
-                      <span className="text-[9px] px-1.5 py-0.2 rounded bg-[#F5F7F9] text-[#64748B] border border-[#E5E7EB] font-medium">
-                        {off.pleton.replace('Pleton ', '')}
-                      </span>
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        {off.jenis_penugasan === 'Dinamis' && (
+                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-[#E8F7F7] text-[#0E6B6E] border border-[#79CDD0] font-bold">
+                            Dinamis
+                          </span>
+                        )}
+                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-[#F5F7F9] text-[#64748B] border border-[#E5E7EB] font-medium">
+                          {off.pleton.replace('Pleton ', '')}
+                        </span>
+                      </div>
                     </div>
                     {off.jabatan && (
                       <div className="text-[10px] text-[#64748B] truncate">{off.jabatan}</div>

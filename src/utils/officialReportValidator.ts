@@ -93,7 +93,18 @@ function checkWeatherContradictions(
     missingFields.push('Alasan pengisian cuaca manual (wajib karena bukan dari METAR WIII/BMKG)');
   }
 
-  // Detect visibility contradiction (e.g. Kabut/Hujan Lebat/Badai paired with >= 10 km / > 15 km or clear sky contradiction)
+  if (
+    snapshot?.suhuC !== null &&
+    snapshot?.suhuC !== undefined &&
+    Number.isFinite(snapshot.suhuC) &&
+    (snapshot.suhuC < 5 || snapshot.suhuC > 55)
+  ) {
+    contradictions.push(
+      `Kontradiksi cuaca: Suhu ${snapshot.suhuC}°C berada di luar rentang realistis operasional CGK (5°C–55°C).`
+    );
+  }
+
+  // Detect visibility contradiction (e.g. Kabut/Hujan Lebat/Badai paired with >= 10 km or clear sky paired with < 1 km)
   if (visRaw) {
     const kmMatch = visRaw.match(/(\d+(?:[.,]\d+)?)\s*km/);
     const mMatch = visRaw.match(/(\d+)\s*m(?!\w)/);
@@ -108,6 +119,16 @@ function checkWeatherContradictions(
     ) {
       contradictions.push(
         'Kontradiksi cuaca: Kondisi Kabut Tebal/Hujan Lebat/Badai tidak konsisten dengan jarak pandang >= 10 km.'
+      );
+    }
+    if (
+      visMeters !== null &&
+      /\bcerah\b|\bclear\b|\bcavok\b/.test(combinedWeather) &&
+      !/kabut|hujan|fog|mist|haze|asap/.test(combinedWeather) &&
+      visMeters < 1000
+    ) {
+      contradictions.push(
+        'Kontradiksi cuaca: Kondisi Cerah/Clear tidak konsisten dengan jarak pandang < 1 km.'
       );
     }
   }

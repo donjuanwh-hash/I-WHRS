@@ -23,6 +23,7 @@ import {
   IcaoExecutiveConfig,
 } from '../utils/icaoExecutivePdf';
 import { printHtmlDocument } from '../utils/pageExportHandler';
+import { getWildlifeLogoUrl } from '../utils/wildlifeLogo';
 import {
   isDateInMonth,
   getPelumpuhanSummary,
@@ -111,7 +112,7 @@ export const IcaoExecutiveModal: React.FC<IcaoExecutiveModalProps> = ({
   const isCompliantTarget = strikeRateNum <= 0.5;
 
   // Direct Download Trigger
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     setIsDownloading(true);
     try {
       const config: IcaoExecutiveConfig = {
@@ -125,7 +126,7 @@ export const IcaoExecutiveModal: React.FC<IcaoExecutiveModalProps> = ({
         approvedByName,
         approvedByTitle,
       };
-      generateIcaoExecutivePdf(appState, config);
+      await generateIcaoExecutivePdf(appState, config);
     } catch (err) {
       console.error('Error generating ICAO PDF:', err);
     } finally {
@@ -137,10 +138,13 @@ export const IcaoExecutiveModal: React.FC<IcaoExecutiveModalProps> = ({
   const handlePrintA4 = () => {
     const html = `
       <div style="font-family: Arial, sans-serif; color: #0f172a; padding: 10px;">
-        <div style="background: #0b2545; color: #ffffff; padding: 14px 18px; border-radius: 4px; margin-bottom: 15px; border-bottom: 3px solid #f59e0b;">
-          <h2 style="margin: 0; font-size: 14px; font-weight: bold; text-transform: uppercase;">PT ANGKASA PURA INDONESIA - BANDARA INTERNASIONAL SOEKARNO-HATTA</h2>
-          <div style="font-size: 10px; color: #cbd5e1; margin-top: 3px;">DIVISI ARFF - UNIT WILDLIFE HAZARD MANAGEMENT (WHMU)</div>
-          <div style="font-size: 9px; color: #fde047; margin-top: 3px; font-weight: bold;">ICAO DOC 9137 PART 3 & ANNEX 14 VOL. 1 §9.4 EXECUTIVE SUMMARY REPORT</div>
+        <div style="background: #0b2545; color: #ffffff; padding: 14px 18px; border-radius: 4px; margin-bottom: 15px; border-bottom: 3px solid #f59e0b; display: flex; align-items: center; gap: 12px;">
+          <img src="${getWildlifeLogoUrl()}" alt="Logo WHMS Wildlife Hazard CGK" style="width: 52px; height: 52px; object-fit: contain; background: #ffffff; border-radius: 6px; padding: 2px; flex-shrink: 0;" />
+          <div>
+            <h2 style="margin: 0; font-size: 14px; font-weight: bold; text-transform: uppercase;">PT ANGKASA PURA INDONESIA - BANDARA INTERNASIONAL SOEKARNO-HATTA</h2>
+            <div style="font-size: 10px; color: #cbd5e1; margin-top: 3px;">DIVISI ARFF - UNIT WILDLIFE HAZARD MANAGEMENT (WHMU)</div>
+            <div style="font-size: 9px; color: #fde047; margin-top: 3px; font-weight: bold;">ICAO DOC 9137 PART 3 & ANNEX 14 VOL. 1 §9.4 EXECUTIVE SUMMARY REPORT</div>
+          </div>
         </div>
 
         <div style="border: 1px solid #cbd5e1; border-radius: 4px; padding: 12px; margin-bottom: 14px; background: #f8fafc;">

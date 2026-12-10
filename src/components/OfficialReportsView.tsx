@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileText,
   Plus,
@@ -22,6 +22,8 @@ import {
   Settings,
   Database,
   RefreshCw,
+  MessageSquare,
+  Check,
 } from 'lucide-react';
 import {
   AppState,
@@ -50,7 +52,9 @@ import {
   getAccentTheme,
   getDocCodeForReportType,
   mergeZoneSpeciesRows,
+  canVerifyReports,
 } from '../types';
+import { verifyOfficialReportOnServer } from '../firebase/authAccountService';
 import {
   CustomSpeciesReviewItem,
   DEFAULT_OFFICIAL_REPORT_SETTINGS,
@@ -82,17 +86,24 @@ import {
   suggestWorShiftFromTime,
 } from '../utils/worObservationEngine';
 import {
+  createOfficialReportOnServer,
   findActiveWorPatrolForPod,
-  reserveOfficialDocumentNumber,
 } from '../firebase/officialReportService';
 import {
   callServerPatrolAction,
+  correctPatrolTimeOnServer,
   fetchOfficialWeatherSnapshot,
   getServerAdjustedNow,
   hasSyncedServerClock,
   syncServerWibTime,
 } from '../utils/serverTimeAndWeather';
 import { SpeciesBab2Selector } from './SpeciesBab2Selector';
+import { QuickWhatsappOfficialModal } from './QuickWhatsappOfficialModal';
+import {
+  ParsedWhatsAppReportResult,
+  copyTextToClipboard,
+  formatOfficialReportForWhatsApp,
+} from '../utils/officialReportWhatsApp';
 
 interface OfficialReportsViewProps {
   reports: OfficialReportDocument[];
@@ -102,7 +113,11 @@ interface OfficialReportsViewProps {
   isAdmin: boolean;
   officers: PetugasWildlife[];
   zoneConfigVersion: string;
-  onSaveReport: (report: OfficialReportDocument) => Promise<void>;
+  onSyncReport?: (report: OfficialReportDocument) => void;
+  onSaveReport: (
+    report: OfficialReportDocument,
+    options?: { revisionReason?: string }
+  ) => Promise<OfficialReportDocument | void>;
   onDeleteReport: (reportId: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -176,6 +191,15 @@ const TriStateInput: React.FC<{
           className="w-full min-h-[40px] px-3 py-2 text-sm rounded-lg border border-[#CBD5E1] dark:border-slate-700 bg-white dark:bg-slate-900 text-[#0F172A] dark:text-white placeholder:text-[#94A3B8] placeholder:italic focus:outline-none focus:border-[#0E6B6E]"
         />
       )}
+
+      <QuickWhatsappOfficialModal
+        isOpen={waQuickOpen}
+        onClose={() => setWaQuickOpen(false)}
+        masterSpecies={masterSpecies}
+        defaultPleton={resolvedActorIdentity.pleton}
+        onCreateFromWhatsApp={handleCreateFromWhatsApp}
+        onNotify={onNotify}
+      />
     </div>
   );
 };
@@ -236,13 +260,17 @@ const WeatherSnapshotCard: React.FC<{
     }
   };
 
-  const handleSaveManual = () => {
+  const handleSaveManual = async () => {
     if (!manualCond.trim() || !manualReason.trim()) {
       onNotify('Kondisi cuaca manual dan alasan pengisian manual wajib diisi.');
       return;
     }
-    const wib = getCurrentWibDateAndTime();
-    const nowIso = getServerAdjustedNow().toISOString();
+    if (!hasSyncedServerClock()) {
+      await syncServerWibTime().catch(() => {});
+    }
+    const serverNow = getServerAdjustedNow();
+    const wib = getCurrentWibDateAndTime(serverNow);
+    const nowIso = serverNow.toISOString();
     onUpdate({
       available: true,
       sumber: 'Manual',
@@ -261,7 +289,7 @@ const WeatherSnapshotCard: React.FC<{
       capturedAtIso: nowIso,
     });
     setManualOpen(false);
-    onNotify('Cuaca manual beserta alasan tersimpan.');
+    onNotify('Cuaca manual beserta alasan tersimpan (stempel WIB server).');
   };
 
   return (
@@ -388,6 +416,7 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
   isAdmin,
   officers,
   zoneConfigVersion,
+  onSyncReport,
   onSaveReport,
   onDeleteReport,
   onNotify,
@@ -399,7 +428,10 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
   const [workspaceMode, setWorkspaceMode] = useState<'editor' | 'preview' | 'admin'>('editor');
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [isCreating, setIsCreating] = useState<boolean>(false);
+  const [createActivityDate, setCreateActivityDate] = useState<string>('');
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
+  const [waQuickOpen, setWaQuickOpen] = useState<boolean>(false);
+  const [copiedWaId, setCopiedWaId] = useState<string | null>(null);
 
   // Server clock, BAB 2 master species, custom species queue, settings
   const [serverWibLabel, setServerWibLabel] = useState<string>('');
@@ -462,6 +494,8 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
   }, []);
 
   // Resolve current logged-in user's NIP/NIK strictly from account/officer profile (never placeholder)
+  const isDeptHead = useMemo(() => canVerifyReports(userProfile), [userProfile]);
+
   const resolvedActorIdentity = useMemo(() => {
     const matchedOfficer = (officers || []).find(
       (o) =>
@@ -469,16 +503,24 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
         (o.nik && userProfile.nik && o.nik === userProfile.nik) ||
         o.nama.toLowerCase() === userProfile.nama.toLowerCase()
     );
-    const nip = (matchedOfficer?.nip || userProfile.nik || '').trim();
+    const nip = (
+      userProfile.nip_laporan ||
+      matchedOfficer?.nip_laporan ||
+      matchedOfficer?.nip ||
+      userProfile.nik ||
+      ''
+    ).trim();
     const nama = (userProfile.nama || '').trim();
     const jabatan = (
       matchedOfficer?.jabatan ||
       userProfile.jabatan ||
-      (userRole === 'supervisor'
+      (isDeptHead
+        ? 'Department Head'
+        : userRole === 'supervisor'
         ? 'Supervisor / Pleton Commander'
         : userRole === 'admin'
         ? 'Administrator WHU'
-        : 'Petugas WHU')
+        : 'Wildlife Hazard Officer')
     ).trim();
     return {
       uid: userProfile.uid,
@@ -487,7 +529,7 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
       pleton: userProfile.pleton || matchedOfficer?.pleton || '',
       jabatan,
     };
-  }, [officers, userProfile, userRole]);
+  }, [officers, userProfile, userRole, isDeptHead]);
 
   const activeDoc = useMemo(() => {
     if (draftDoc && draftDoc.id === selectedId) return draftDoc;
@@ -537,58 +579,87 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
       if (!hasSyncedServerClock()) {
         await syncServerWibTime().catch(() => {});
       }
-      const { dateStr, fullWibLabel } = getCurrentWibDateAndTime(getServerAdjustedNow());
-      const yearMonth = dateStr.slice(0, 7);
-      const docCode = getDocCodeForReportType(reportType);
-      const reserved = await reserveOfficialDocumentNumber(docCode, yearMonth, reports);
-      const nowIso = getServerAdjustedNow().toISOString();
-      const newId = `offrep-${docCode.toLowerCase()}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-
-      const initialStatus: OfficialReportStatus =
-        reportType === 'WSR' ? 'Initial Report' : 'Draft';
-
-      const newDoc: OfficialReportDocument = {
-        id: newId,
+      const created = await createOfficialReportOnServer({
         reportType,
-        docCode,
-        documentNumber: reserved.documentNumber,
-        yearMonth: reserved.yearMonth,
-        sequenceNumber: reserved.sequenceNumber,
-        status: initialStatus,
-        createdAtIso: nowIso,
-        updatedAtIso: nowIso,
-        waktuLaporanWib: fullWibLabel,
-        pelapor: {
-          uid: resolvedActorIdentity.uid,
-          nama: resolvedActorIdentity.nama,
-          nip: resolvedActorIdentity.nip,
-          pleton: resolvedActorIdentity.pleton,
-          jabatan: resolvedActorIdentity.jabatan,
-          peranLabel: 'Pelapor',
-        },
-        verifikator: null,
+        activityDate: createActivityDate || undefined,
         pleton: resolvedActorIdentity.pleton,
-        created_by_uid: resolvedActorIdentity.uid,
-        worData:
-          reportType === 'WOR'
-            ? createEmptyWorData(resolvedActorIdentity.pleton, zoneConfigVersion)
-            : undefined,
-        wsrData: reportType === 'WSR' ? createEmptyWsrData() : undefined,
-        whrData: reportType === 'WHR' ? createEmptyWhrData() : undefined,
-        isFrozen: false,
-        revisionLogs: [],
-      };
+        zoneConfigVersion,
+      });
 
-      await onSaveReport(newDoc);
-      setSelectedId(newDoc.id);
-      setDraftDoc(structuredClone(newDoc));
+      onSyncReport?.(created);
+      setSelectedId(created.id);
+      setDraftDoc(structuredClone(created));
       setWorkspaceMode('editor');
-      onNotify(`Dokumen ${newDoc.documentNumber} dibuat (${initialStatus}).`);
+      onNotify(`Dokumen ${created.documentNumber} dibuat (${created.status}).`);
     } catch (err: any) {
-      onNotify(`Gagal membuat dokumen resmi: ${err?.message || 'Kesalahan sistem'}`);
+      onNotify(`Gagal membuat dokumen resmi: ${err?.message || 'Kesalahan server'}`);
     } finally {
       setIsCreating(false);
     }
+  };
+
+  const handleCopyActiveToWhatsApp = async () => {
+    if (!activeDoc) return;
+    const waText = formatOfficialReportForWhatsApp(activeDoc, masterSpecies);
+    const ok = await copyTextToClipboard(waText);
+    if (ok) {
+      setCopiedWaId(activeDoc.id);
+      onNotify(`Format WhatsApp ${activeDoc.reportType} (${activeDoc.documentNumber}) disalin ke clipboard.`);
+      setTimeout(() => {
+        setCopiedWaId((prev) => (prev === activeDoc.id ? null : prev));
+      }, 2400);
+    } else {
+      onNotify('Gagal menyalin ke clipboard otomatis.');
+    }
+  };
+
+  const handleCreateFromWhatsApp = async (parsed: ParsedWhatsAppReportResult) => {
+    if (!hasSyncedServerClock()) {
+      await syncServerWibTime().catch(() => {});
+    }
+    const created = await createOfficialReportOnServer({
+      reportType: parsed.reportType,
+      activityDate: parsed.activityDate || createActivityDate || undefined,
+      pleton: parsed.pleton || resolvedActorIdentity.pleton,
+      zoneConfigVersion,
+    });
+
+    const hydrated: OfficialReportDocument = structuredClone(created);
+    if (parsed.reportType === 'WOR' && parsed.worData) {
+      hydrated.worData = {
+        ...(hydrated.worData || parsed.worData),
+        ...parsed.worData,
+        patrolTiming: hydrated.worData?.patrolTiming || parsed.worData.patrolTiming,
+        weatherSnapshots: hydrated.worData?.weatherSnapshots || [],
+        zones: (hydrated.worData?.zones || parsed.worData.zones).map((baseZ) => {
+          const parsedZ = parsed.worData?.zones.find((z) => z.zoneCode === baseZ.zoneCode);
+          return parsedZ ? { ...baseZ, ...parsedZ } : baseZ;
+        }),
+      };
+      if (parsed.pleton) hydrated.pleton = parsed.pleton;
+    } else if (parsed.reportType === 'WSR' && parsed.wsrData) {
+      hydrated.wsrData = {
+        ...(hydrated.wsrData || parsed.wsrData),
+        ...parsed.wsrData,
+        weatherSnapshot: hydrated.wsrData?.weatherSnapshot || null,
+      };
+    } else if (parsed.reportType === 'WHR' && parsed.whrData) {
+      hydrated.whrData = {
+        ...(hydrated.whrData || parsed.whrData),
+        ...parsed.whrData,
+        weatherSnapshot: hydrated.whrData?.weatherSnapshot || null,
+      };
+    }
+
+    hydrated.updatedAtIso = getServerAdjustedNow().toISOString();
+    const saved = (await onSaveReport(hydrated)) || hydrated;
+    onSyncReport?.(saved);
+    setSelectedId(saved.id);
+    setDraftDoc(structuredClone(saved));
+    setWorkspaceMode('editor');
+    onNotify(
+      `Dokumen ${saved.documentNumber} (${saved.reportType}) dibuat dari teks WhatsApp (${parsed.matchedFieldsCount} isian terbaca).`
+    );
   };
 
   const updateDraft = (updater: (prev: OfficialReportDocument) => OfficialReportDocument) => {
@@ -612,8 +683,9 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
         updatedAtIso: getServerAdjustedNow().toISOString(),
       };
 
+      const activeRevisionReason = revisionReason.trim();
       if (target.isFrozen && revisionOpen && !overrideDoc) {
-        if (!revisionReason.trim()) {
+        if (!activeRevisionReason) {
           onNotify('Alasan revisi wajib diisi sebelum menyimpan perubahan pada dokumen yang sudah dibekukan.');
           setIsSaving(false);
           return;
@@ -626,7 +698,7 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
           actorUid: resolvedActorIdentity.uid,
           actorNama: resolvedActorIdentity.nama,
           actorNip: resolvedActorIdentity.nip,
-          reason: revisionReason.trim(),
+          reason: activeRevisionReason,
           previousStatus: target.status,
           nextStatus: target.status,
         };
@@ -641,13 +713,16 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
         };
       }
 
-      await onSaveReport(updated);
-      setDraftDoc(structuredClone(updated));
+      const savedDoc =
+        (await onSaveReport(updated, {
+          revisionReason: activeRevisionReason || undefined,
+        })) || updated;
+      setDraftDoc(structuredClone(savedDoc));
       setRevisionOpen(false);
       setRevisionReason('');
-      onNotify(`Dokumen ${updated.documentNumber} berhasil disimpan.`);
+      onNotify(`Dokumen ${savedDoc.documentNumber} berhasil disimpan.`);
     } catch (err: any) {
-      onNotify(`Gagal menyimpan dokumen: ${err?.message || 'Kesalahan Cloud Firestore'}`);
+      onNotify(`Gagal menyimpan dokumen: ${err?.message || 'Kesalahan server'}`);
     } finally {
       setIsSaving(false);
     }
@@ -671,8 +746,8 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
     }
 
     if (isFinal) {
-      if (userRole !== 'supervisor' && !isAdmin) {
-        onNotify('Hanya Supervisor / Administrator yang dapat mengesahkan status final.');
+      if (!isDeptHead) {
+        onNotify('Akses Ditolak: Hanya akun dengan peran Department Head yang berwenang mengesahkan status final.');
         return;
       }
       if (!activeDoc.verifikator) {
@@ -728,8 +803,8 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
 
   const handleVerifyDeptHead = async () => {
     if (!activeDoc) return;
-    if (userRole !== 'supervisor' && !isAdmin) {
-      onNotify('Hanya Supervisor / Administrator yang dapat menandatangani Verifikasi Dept Head.');
+    if (!isDeptHead) {
+      onNotify('Akses Ditolak: Hanya akun dengan peran Department Head yang berwenang memverifikasi laporan.');
       return;
     }
 
@@ -750,7 +825,29 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
       return;
     }
 
-    const { fullWibLabel } = getCurrentWibDateAndTime(getServerAdjustedNow());
+    let verifiedAtIso = getServerAdjustedNow().toISOString();
+    let verifiedAtWib = getCurrentWibDateAndTime(getServerAdjustedNow()).fullWibLabel;
+    try {
+      const serverCheck = await verifyOfficialReportOnServer({
+        reportId: activeDoc.id,
+        reportType: activeDoc.reportType,
+        documentNumber: activeDoc.documentNumber,
+        pelaporUid: activeDoc.pelapor?.uid,
+        pelaporNip: activeDoc.pelapor?.nip,
+      });
+      if (serverCheck.report) {
+        setDraftDoc(structuredClone(serverCheck.report));
+        onSyncReport?.(serverCheck.report);
+        onNotify(`Dokumen ${serverCheck.report.documentNumber} berhasil diverifikasi Department Head.`);
+        return;
+      }
+      if (serverCheck.verifiedAtIso) verifiedAtIso = serverCheck.verifiedAtIso;
+      if (serverCheck.verifiedAtWib) verifiedAtWib = serverCheck.verifiedAtWib;
+    } catch (err: any) {
+      onNotify(err?.message || 'Verifikasi ditolak oleh server.');
+      return;
+    }
+
     const updated: OfficialReportDocument = {
       ...structuredClone(activeDoc),
       verifikator: {
@@ -758,10 +855,10 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
         nama: resolvedActorIdentity.nama,
         nip: resolvedActorIdentity.nip,
         jabatan: resolvedActorIdentity.jabatan,
-        verifiedAtIso: getServerAdjustedNow().toISOString(),
-        verifiedAtWib: fullWibLabel,
+        verifiedAtIso,
+        verifiedAtWib,
       },
-      updatedAtIso: getServerAdjustedNow().toISOString(),
+      updatedAtIso: verifiedAtIso,
     };
     await handleSaveCurrent(updated);
   };
@@ -919,22 +1016,22 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
   const canEditSelected = useMemo(() => {
     if (!activeDoc) return false;
     if (activeDoc.isFrozen && !revisionOpen) return false;
-    if (isAdmin || userRole === 'supervisor') return true;
+    if (isAdmin || isDeptHead || userRole === 'supervisor') return true;
     const isFinal = isOfficialReportFinalStatus(activeDoc.status);
     return !isFinal && activeDoc.created_by_uid === userProfile.uid;
-  }, [activeDoc, isAdmin, userRole, userProfile.uid, revisionOpen]);
+  }, [activeDoc, isAdmin, isDeptHead, userRole, userProfile.uid, revisionOpen]);
 
   const canUnlockRevision = useMemo(() => {
     if (!activeDoc || !activeDoc.isFrozen) return false;
-    if (isAdmin || userRole === 'supervisor') return true;
+    if (isAdmin || isDeptHead || userRole === 'supervisor') return true;
     return !isOfficialReportFinalStatus(activeDoc.status) && activeDoc.created_by_uid === userProfile.uid;
-  }, [activeDoc, isAdmin, userRole, userProfile.uid]);
+  }, [activeDoc, isAdmin, isDeptHead, userRole, userProfile.uid]);
 
   const handleImportBab2Seed = async () => {
     if (!isAdmin) return;
     try {
       const count = await importMasterBurungBab2Seed(resolvedActorIdentity.nama || 'Administrator');
-      onNotify(`Master ${count} jenis burung BAB 2 berhasil diimpor ke Firestore.`);
+      onNotify(`Master ${count} jenis burung BAB 2 berhasil diimpor ke database server.`);
     } catch (err: any) {
       onNotify(`Gagal impor BAB 2: ${err?.message || 'Error'}`);
     }
@@ -979,6 +1076,18 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col">
+            <label className="text-[10px] font-semibold text-[#64748B] leading-none mb-1">
+              Tgl Kegiatan (Opsional WIB)
+            </label>
+            <input
+              type="date"
+              value={createActivityDate}
+              onChange={(e) => setCreateActivityDate(e.target.value)}
+              title="Bulan & tahun nomor dokumen otomatis mengikuti tanggal kegiatan (WIB); kosongkan untuk hari ini (WIB)"
+              className="min-h-[38px] px-2.5 py-1 text-xs rounded-lg border border-[#CBD5E1] dark:border-slate-700 bg-white dark:bg-slate-800 text-[#0F172A] dark:text-white"
+            />
+          </div>
           <button
             type="button"
             disabled={isCreating}
@@ -1005,6 +1114,16 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
           >
             <Plus className="w-4 h-4" />
             <span>Buat WHR (OCC)</span>
+          </button>
+          <button
+            type="button"
+            disabled={isCreating}
+            onClick={() => setWaQuickOpen(true)}
+            className="min-h-[44px] px-3 py-2 rounded-lg text-xs font-bold bg-[#15803D] hover:bg-[#166534] text-white flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+            title="Fitur Cepat: Tempel teks WhatsApp untuk isi otomatis WOR/WSR/WHR atau salin template WA"
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span>Cepat via Salin WA</span>
           </button>
           {isAdmin && (
             <button
@@ -1199,6 +1318,22 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
 
                     <button
                       type="button"
+                      onClick={handleCopyActiveToWhatsApp}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold bg-[#15803D] hover:bg-[#166534] text-white flex items-center gap-1.5 transition cursor-pointer"
+                      title="Salin ringkasan laporan ini ke format WhatsApp"
+                    >
+                      {copiedWaId === activeDoc.id ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <MessageSquare className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {copiedWaId === activeDoc.id ? 'Tersalin ke WA' : 'Salin ke WhatsApp'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => printOfficialReportToPdf(activeDoc, masterSpecies)}
                       className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold bg-[#263238] hover:bg-[#1E293B] text-white flex items-center gap-1.5 transition cursor-pointer"
                     >
@@ -1210,9 +1345,13 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          await onDeleteReport(activeDoc.id);
-                          setSelectedId(null);
-                          setDraftDoc(null);
+                          try {
+                            await onDeleteReport(activeDoc.id);
+                            setSelectedId(null);
+                            setDraftDoc(null);
+                          } catch (err: any) {
+                            onNotify(err?.message || 'Gagal menghapus dokumen resmi.');
+                          }
                         }}
                         className="min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-[#FECACA] text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center gap-1 transition cursor-pointer"
                         title="Hapus Dokumen"
@@ -1357,7 +1496,7 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
                               Ajukan Verifikasi (Bekukan)
                             </button>
                           )}
-                          {(userRole === 'supervisor' || isAdmin) && (
+                          {isDeptHead && (
                             <>
                               <button
                                 type="button"
@@ -1398,7 +1537,7 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
                               </button>
                             </>
                           )}
-                          {(userRole === 'supervisor' || isAdmin) && (
+                          {isDeptHead && (
                             <>
                               <button
                                 type="button"
@@ -1446,7 +1585,7 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
                               </button>
                             </>
                           )}
-                          {(userRole === 'supervisor' || isAdmin) && (
+                          {isDeptHead && (
                             <>
                               <button
                                 type="button"
@@ -1567,7 +1706,7 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
                         masterLoaded={masterLoaded}
                         settings={reportSettings}
                         isAdmin={isAdmin}
-                        isSupervisor={userRole === 'supervisor'}
+                        isDeptHead={isDeptHead}
                         actorIdentity={resolvedActorIdentity}
                         zoneSpeciesInput={zoneSpeciesInput}
                         setZoneSpeciesInput={setZoneSpeciesInput}
@@ -1579,6 +1718,10 @@ export const OfficialReportsView: React.FC<OfficialReportsViewProps> = ({
                         onChange={(nextWor) =>
                           updateDraft((prev) => ({ ...prev, worData: nextWor }))
                         }
+                        onSyncServerReport={(updatedDoc) => {
+                          setDraftDoc(structuredClone(updatedDoc));
+                          onSyncReport?.(updatedDoc);
+                        }}
                         onNotify={onNotify}
                       />
                     )}
@@ -1925,7 +2068,7 @@ const WorEditorSection: React.FC<{
   masterLoaded: boolean;
   settings: OfficialReportSettings;
   isAdmin: boolean;
-  isSupervisor: boolean;
+  isDeptHead: boolean;
   actorIdentity: { uid: string; nama: string; nip: string; pleton: string; jabatan: string };
   zoneSpeciesInput: Record<
     string,
@@ -1955,6 +2098,7 @@ const WorEditorSection: React.FC<{
   onImportMasterClick: () => void;
   onLogCustomSpecies: (nama: string) => void;
   onChange: (next: NonNullable<OfficialReportDocument['worData']>) => void;
+  onSyncServerReport?: (doc: OfficialReportDocument) => void;
   onNotify: (msg: string) => void;
 }> = ({
   reportId,
@@ -1965,7 +2109,7 @@ const WorEditorSection: React.FC<{
   masterLoaded,
   settings,
   isAdmin,
-  isSupervisor,
+  isDeptHead,
   actorIdentity,
   zoneSpeciesInput,
   setZoneSpeciesInput,
@@ -1973,6 +2117,7 @@ const WorEditorSection: React.FC<{
   onImportMasterClick,
   onLogCustomSpecies,
   onChange,
+  onSyncServerReport,
   onNotify,
 }) => {
   const summary = useMemo(() => computeWorSummary(wor), [wor]);
@@ -1983,7 +2128,13 @@ const WorEditorSection: React.FC<{
   );
   const [newPersonelName, setNewPersonelName] = useState('');
   const [patrolBusy, setPatrolBusy] = useState(false);
+  const [corrBusy, setCorrBusy] = useState(false);
   const [manualShiftSelected, setManualShiftSelected] = useState(false);
+
+  const worRef = useRef(wor);
+  worRef.current = wor;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   useEffect(() => {
     setManualShiftSelected(false);
@@ -1997,9 +2148,9 @@ const WorEditorSection: React.FC<{
   const [corrReason, setCorrReason] = useState('');
 
   const patrolTiming: PatrolTimingState = wor.patrolTiming || createEmptyPatrolTiming();
-  const canDeptHeadCorrect = isAdmin || isSupervisor;
+  const canDeptHeadCorrect = isDeptHead || isAdmin;
 
-  // Periodic weather capture while patrol is running
+  // Periodic weather capture while patrol is running (uses refs so form edits do not reset interval)
   useEffect(() => {
     if (disabled || patrolTiming.status !== 'berjalan') return;
     const intervalMs = Math.max(5, settings.worPeriodicIntervalMinutes || 30) * 60 * 1000;
@@ -2009,16 +2160,17 @@ const WorEditorSection: React.FC<{
           expiryMinutes: settings.weatherExpiryMinutes,
         });
         snap.label = 'Berkala';
-        onChange({
-          ...wor,
-          weatherSnapshots: [...(wor.weatherSnapshots || []), snap],
+        const latestWor = worRef.current;
+        onChangeRef.current({
+          ...latestWor,
+          weatherSnapshots: [...(latestWor.weatherSnapshots || []), snap],
         });
       } catch {
         // ignore transient periodic fetch error
       }
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [disabled, patrolTiming.status, settings.worPeriodicIntervalMinutes, settings.weatherExpiryMinutes, wor, onChange]);
+  }, [disabled, patrolTiming.status, settings.worPeriodicIntervalMinutes, settings.weatherExpiryMinutes]);
 
   const handlePatrolAction = async (action: 'start' | 'pause' | 'resume' | 'finish') => {
     if (disabled || patrolBusy) return;
@@ -2039,14 +2191,14 @@ const WorEditorSection: React.FC<{
         reportId,
         shiftDinas: wor.shiftDinas,
         tanggalPatroli: wor.tanggalPatroli,
-        currentTiming: patrolTiming,
       });
 
-      let nextSnapshots = [...(wor.weatherSnapshots || [])];
-      let nextCond = wor.kondisiCuaca;
-      let nextVis = wor.jarakPandang;
-      let nextTemp = wor.suhuKelembaban;
-      let nextWind = wor.angin;
+      const currentWor = worRef.current;
+      let nextSnapshots = [...(currentWor.weatherSnapshots || [])];
+      let nextCond = currentWor.kondisiCuaca;
+      let nextVis = currentWor.jarakPandang;
+      let nextTemp = currentWor.suhuKelembaban;
+      let nextWind = currentWor.angin;
 
       if (action === 'start' || action === 'finish') {
         const snap = await fetchOfficialWeatherSnapshot({
@@ -2074,27 +2226,38 @@ const WorEditorSection: React.FC<{
         }
       }
 
-      onChange({
-        ...wor,
-        tanggalPatroli: res.tanggalPatroli || wor.tanggalPatroli,
-        shiftDinas: res.shiftDinas || wor.shiftDinas,
-        waktuPatroliMulai: res.waktuPatroliMulai || wor.waktuPatroliMulai,
-        waktuPatroliSelesai: res.waktuPatroliSelesai || wor.waktuPatroliSelesai,
+      const nextWor: NonNullable<OfficialReportDocument['worData']> = {
+        ...currentWor,
+        tanggalPatroli: res.tanggalPatroli || currentWor.tanggalPatroli,
+        shiftDinas: res.shiftDinas || currentWor.shiftDinas,
+        waktuPatroliMulai: res.waktuPatroliMulai || currentWor.waktuPatroliMulai,
+        waktuPatroliSelesai: res.waktuPatroliSelesai || currentWor.waktuPatroliSelesai,
         durasiPatroliMenit:
           typeof res.durasiPatroliMenit === 'number'
             ? res.durasiPatroliMenit
-            : wor.durasiPatroliMenit,
+            : currentWor.durasiPatroliMenit,
         patrolTiming: {
           ...res.patrolTiming,
           diLuarJamDinasAlasan:
-            patrolTiming.diLuarJamDinasAlasan || res.patrolTiming.diLuarJamDinasAlasan || '',
+            currentWor.patrolTiming?.diLuarJamDinasAlasan ||
+            res.patrolTiming.diLuarJamDinasAlasan ||
+            '',
         },
         weatherSnapshots: nextSnapshots,
         kondisiCuaca: nextCond,
         jarakPandang: nextVis,
         suhuKelembaban: nextTemp,
         angin: nextWind,
-      });
+      };
+
+      if (res.report && onSyncServerReport) {
+        onSyncServerReport({
+          ...res.report,
+          worData: nextWor,
+        });
+      } else {
+        onChange(nextWor);
+      }
 
       const labelMap = {
         start: `Patroli dimulai (Server WIB ${res.waktuPatroliMulai}).`,
@@ -2110,47 +2273,34 @@ const WorEditorSection: React.FC<{
     }
   };
 
-  const handleApplyDeptHeadCorrection = () => {
-    if (!canDeptHeadCorrect) return;
+  const handleApplyDeptHeadCorrection = async () => {
+    if (!canDeptHeadCorrect || corrBusy) return;
     if (!corrReason.trim() || !/^\d{2}:\d{2}$/.test(corrStart) || !/^\d{2}:\d{2}$/.test(corrEnd)) {
       onNotify('Tanggal, jam mulai, jam selesai (HH:mm), dan alasan koreksi wajib diisi.');
       return;
     }
-    const [h1, m1] = corrStart.split(':').map(Number);
-    const [h2, m2] = corrEnd.split(':').map(Number);
-    let diff = h2 * 60 + m2 - (h1 * 60 + m1);
-    if (diff < 0 && wor.shiftDinas === 'Dinas Malam') diff += 24 * 60;
-    if (diff <= 0) {
-      onNotify('Waktu selesai harus setelah waktu mulai.');
-      return;
+    setCorrBusy(true);
+    try {
+      const updatedDoc = await correctPatrolTimeOnServer({
+        reportId,
+        tanggalPatroli: corrDate || wor.tanggalPatroli,
+        waktuPatroliMulai: corrStart,
+        waktuPatroliSelesai: corrEnd,
+        reason: corrReason.trim(),
+      });
+      if (onSyncServerReport) {
+        onSyncServerReport(updatedDoc);
+      } else if (updatedDoc.worData) {
+        onChange(updatedDoc.worData);
+      }
+      setCorrectionOpen(false);
+      setCorrReason('');
+      onNotify('Koreksi waktu patroli Dept Head diterapkan dan dicatat di server.');
+    } catch (err: any) {
+      onNotify(err?.message || 'Gagal menerapkan koreksi waktu patroli di server.');
+    } finally {
+      setCorrBusy(false);
     }
-    const netDuration = Math.max(1, diff - (patrolTiming.totalBreakMenit || 0));
-    const { fullWibLabel } = getCurrentWibDateAndTime(getServerAdjustedNow());
-    onChange({
-      ...wor,
-      tanggalPatroli: corrDate || wor.tanggalPatroli,
-      waktuPatroliMulai: corrStart,
-      waktuPatroliSelesai: corrEnd,
-      durasiPatroliMenit: netDuration,
-      patrolTiming: {
-        ...patrolTiming,
-        status: 'selesai',
-        startedAtWib: corrStart,
-        finishedAtWib: corrEnd,
-        totalDurasiMenit: netDuration,
-        correctedByDeptHead: {
-          uid: actorIdentity.uid,
-          nama: actorIdentity.nama,
-          nip: actorIdentity.nip,
-          reason: corrReason.trim(),
-          correctedAtIso: getServerAdjustedNow().toISOString(),
-          correctedAtWib: fullWibLabel,
-        },
-      },
-    });
-    setCorrectionOpen(false);
-    setCorrReason('');
-    onNotify('Koreksi waktu patroli Dept Head diterapkan dan dicatat.');
   };
 
   const updateZone = (zoneCode: string, updater: (z: WorZoneEntry) => WorZoneEntry) => {
@@ -2161,8 +2311,8 @@ const WorEditorSection: React.FC<{
   };
 
   return (
-    <fieldset disabled={disabled} className="space-y-6">
-      {/* Server Patrol Timer Controls */}
+    <div className="space-y-6">
+      {/* Server Patrol Timer Controls (Dept Head correction remains accessible on frozen reports) */}
       <div className="p-3.5 rounded-xl border border-[#93C5FD] bg-[#EFF6FF]/60 dark:bg-slate-800/60 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -2239,14 +2389,14 @@ const WorEditorSection: React.FC<{
           {canDeptHeadCorrect && (
             <button
               type="button"
-              disabled={disabled}
+              disabled={corrBusy}
               onClick={() => {
                 setCorrDate(wor.tanggalPatroli);
                 setCorrStart(wor.waktuPatroliMulai);
                 setCorrEnd(wor.waktuPatroliSelesai);
                 setCorrectionOpen((v) => !v);
               }}
-              className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold border border-[#CBD5E1] bg-white text-[#263238] cursor-pointer"
+              className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold border border-[#CBD5E1] bg-white text-[#263238] cursor-pointer disabled:opacity-50"
             >
               Koreksi Waktu (Dept Head)
             </button>
@@ -2260,6 +2410,7 @@ const WorEditorSection: React.FC<{
             </div>
             <input
               type="text"
+              disabled={disabled}
               value={patrolTiming.diLuarJamDinasAlasan || ''}
               onChange={(e) =>
                 onChange({
@@ -2271,7 +2422,7 @@ const WorEditorSection: React.FC<{
                 })
               }
               placeholder="Wajib ketik alasan patroli di luar jam dinas..."
-              className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded border border-[#FCA5A5] bg-white text-[#0F172A]"
+              className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded border border-[#FCA5A5] bg-white text-[#0F172A] disabled:opacity-60"
             />
           </div>
         )}
@@ -2279,23 +2430,26 @@ const WorEditorSection: React.FC<{
         {correctionOpen && canDeptHeadCorrect && (
           <div className="p-3 rounded-lg border border-[#0E6B6E] bg-white space-y-2">
             <div className="text-xs font-bold text-[#0E6B6E]">
-              Koreksi Manual Waktu Patroli (Khusus Department Head / Admin)
+              Koreksi Manual Waktu Patroli (Khusus Department Head / Admin — Tersimpan Langsung di Server)
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <input
                 type="date"
+                disabled={corrBusy}
                 value={corrDate}
                 onChange={(e) => setCorrDate(e.target.value)}
                 className="min-h-[36px] px-2.5 py-1 text-xs rounded border border-[#CBD5E1]"
               />
               <input
                 type="time"
+                disabled={corrBusy}
                 value={corrStart}
                 onChange={(e) => setCorrStart(e.target.value)}
                 className="min-h-[36px] px-2.5 py-1 text-xs rounded border border-[#CBD5E1]"
               />
               <input
                 type="time"
+                disabled={corrBusy}
                 value={corrEnd}
                 onChange={(e) => setCorrEnd(e.target.value)}
                 className="min-h-[36px] px-2.5 py-1 text-xs rounded border border-[#CBD5E1]"
@@ -2304,6 +2458,7 @@ const WorEditorSection: React.FC<{
             <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="text"
+                disabled={corrBusy}
                 value={corrReason}
                 onChange={(e) => setCorrReason(e.target.value)}
                 placeholder="Alasan koreksi waktu (wajib tercatat pada log audit & dokumen)..."
@@ -2311,15 +2466,18 @@ const WorEditorSection: React.FC<{
               />
               <button
                 type="button"
+                disabled={corrBusy}
                 onClick={handleApplyDeptHeadCorrection}
-                className="min-h-[36px] px-3 py-1 rounded bg-[#0E6B6E] text-white text-xs font-bold cursor-pointer"
+                className="min-h-[36px] px-3 py-1 rounded bg-[#0E6B6E] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
               >
-                Terapkan Koreksi
+                {corrBusy ? 'Menyimpan...' : 'Terapkan Koreksi'}
               </button>
             </div>
           </div>
         )}
       </div>
+
+      <fieldset disabled={disabled} className="space-y-6">
 
       {/* Section I */}
       <div className="space-y-3">
@@ -3260,6 +3418,7 @@ const WorEditorSection: React.FC<{
         </p>
       </div>
     </fieldset>
+    </div>
   );
 };
 

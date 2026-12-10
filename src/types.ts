@@ -317,24 +317,58 @@ export interface PopulasiBurungRecord {
   counts: Record<string, PatrolCounts>;
 }
 
-export type AccountStatusType = 'belum_diaktifkan' | 'aktif' | 'nonaktif' | 'terkunci';
+export type AccountStatusType =
+  | 'belum_aktif'
+  | 'belum_diaktifkan'
+  | 'aktif'
+  | 'nonaktif'
+  | 'terkunci';
+
+export type JenisPenugasanType = 'Tetap' | 'Dinamis';
+
+export interface AuthPolicySettings {
+  min_password_length: number;
+  activation_window_days: number;
+  max_failed_attempts: number;
+  unactivated_max_failed_attempts: number;
+  lockout_minutes: number;
+  ip_rate_window_minutes: number;
+  ip_max_attempts: number;
+  ip_unactivated_max_attempts: number;
+  idle_timeout_minutes: number;
+  absolute_timeout_hours: number;
+  updated_at?: string;
+  updated_by?: string | null;
+}
 
 export interface UserAccountProfile {
   uid: string;
+  id?: string;
   officerId: string;
-  nik: string;
+  nik: string | null;
+  username?: string | null;
   nama: string;
   pleton: string;
   jabatan?: string;
   role: UserRole;
+  peran?: UserRole[];
+  jenis_penugasan?: JenisPenugasanType;
+  nip_laporan?: string | null;
   accountStatus: AccountStatusType;
+  status?: AccountStatusType;
   mustChangePassword: boolean;
-  initialPasswordSetAt?: string;
-  passwordChangedAt?: string;
-  lastLoginAt?: string;
+  wajib_ganti_password?: boolean;
+  initialPasswordSetAt?: string | null;
+  batas_aktivasi_at?: string | null;
+  activationExpired?: boolean;
+  hasPassword?: boolean;
+  needsNikVerification?: boolean;
+  passwordChangedAt?: string | null;
+  lastLoginAt?: string | null;
   failedLoginAttempts?: number;
   lockedUntil?: string | null;
-  email: string;
+  email?: string | null;
+  isOwnerGoogle?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -342,18 +376,139 @@ export interface UserAccountProfile {
 export interface PetugasWildlife {
   id: string;
   nama: string;
-  nik?: string;
-  nip?: string;
+  nik?: string | null;
+  username?: string | null;
+  nip?: string | null;
+  nip_laporan?: string | null;
   pleton: 'Pleton Alpha' | 'Pleton Bravo' | 'Pleton Charlie' | 'Pleton Delta' | 'Office Hour' | string;
   jabatan?: string;
   role?: UserRole;
+  peran?: UserRole[];
+  jenis_penugasan?: JenisPenugasanType;
   accountStatus?: AccountStatusType;
+  status?: AccountStatusType;
   uid?: string;
-  lastLoginAt?: string;
+  lastLoginAt?: string | null;
   mustChangePassword?: boolean;
-  initialPasswordSetAt?: string;
+  wajib_ganti_password?: boolean;
+  initialPasswordSetAt?: string | null;
+  batas_aktivasi_at?: string | null;
+  activationExpired?: boolean;
+  hasPassword?: boolean;
+  needsNikVerification?: boolean;
   lockedUntil?: string | null;
+  failedLoginAttempts?: number;
   isActive?: boolean;
+}
+
+export type ShiftDinasType = 'Dinas Pagi' | 'Dinas Malam';
+export type RosterModeType = 'manual' | 'siklus_1p1m2l' | 'siklus_2p2m4l';
+export type TipePenugasanHarian = 'DINAMIS_TUGAS' | 'BKO_TAMBAHAN' | 'TUKAR_JAGA' | 'IZIN_LEPAS';
+
+export interface PletonDefinition {
+  id: string;
+  nama: string;
+  kode: string;
+  tipe: 'regu_shift' | 'office_hour';
+  jam_mulai: string;
+  keterangan?: string | null;
+  aktif: boolean;
+  urutan: number;
+}
+
+export interface RosterConfig {
+  id: string;
+  mode: RosterModeType;
+  auto_resolve: boolean;
+  anchor_date: string | null;
+  pleton_order: string[];
+  jam_pagi_mulai: string;
+  jam_pagi_selesai: string;
+  jam_malam_mulai: string;
+  jam_malam_selesai: string;
+  office_hour_mulai: string;
+  office_hour_selesai: string;
+  status_verifikasi: string;
+  catatan: string;
+  updated_at?: string;
+  updated_by?: string | null;
+}
+
+export interface JadwalDinasEntry {
+  id: string;
+  tanggal_dinas: string;
+  shift_dinas: ShiftDinasType;
+  pleton: string;
+  status: 'terjadwal' | 'selesai' | 'dibatalkan';
+  sumber: 'manual' | 'generator_usulan' | 'pola_usulan';
+  catatan?: string | null;
+  updated_at?: string;
+}
+
+export interface PenugasanHarianEntry {
+  id: string;
+  tanggal_dinas: string;
+  shift_dinas: ShiftDinasType | 'Office Hour';
+  user_id: string;
+  nama?: string;
+  pleton_asal?: string;
+  jabatan?: string;
+  peran?: UserRole[];
+  pleton_tugas: string;
+  tipe_penugasan: TipePenugasanHarian;
+  catatan?: string | null;
+  updated_at?: string;
+}
+
+export interface DinasPersonelMember {
+  id: string;
+  nama: string;
+  jabatan: string;
+  pleton: string;
+  peran: UserRole[];
+  jenis_penugasan: JenisPenugasanType;
+  nip_laporan?: string | null;
+  sumber_penugasan: 'pleton_tetap' | TipePenugasanHarian;
+  catatan?: string | null;
+}
+
+export interface DinasAktifSummary {
+  serverEpochMs: number;
+  serverIso: string;
+  timezone: 'Asia/Jakarta';
+  dateWib: string;
+  timeWib: string;
+  timeFullWib: string;
+  fullWibLabel: string;
+  shiftAktif: ShiftDinasType;
+  shiftWindowLabel: string;
+  tanggalDinas: string;
+  lintasTengahMalam: boolean;
+  pletonBertugas: string | null;
+  statusJadwal: 'terjadwal' | 'pola_usulan' | 'belum_diisi';
+  catatanJadwal: string | null;
+  officeHourAktif: boolean;
+  personelBertugas: DinasPersonelMember[];
+  personelIzinLepas: DinasPersonelMember[];
+  personelDinamisSiaga: DinasPersonelMember[];
+  personelOfficeHour: DinasPersonelMember[];
+  currentUserDuty: {
+    userId: string;
+    nama: string;
+    pletonAsal: string;
+    jenisPenugasan: JenisPenugasanType;
+    sedangBerdinas: boolean;
+    kodeStatus:
+      | 'BERDINAS_AKTIF'
+      | 'BERDINAS_DINAMIS'
+      | 'PERSONEL_DINAMIS_SIAGA'
+      | 'OFFICE_HOUR'
+      | 'IZIN_LEPAS'
+      | 'DI_LUAR_JADWAL_PLETON'
+      | 'BELUM_DIJADWALKAN';
+    labelStatus: string;
+  };
+  rosterConfig: RosterConfig;
 }
 
 export const DEFAULT_PLETON_LIST = [
@@ -365,34 +520,116 @@ export const DEFAULT_PLETON_LIST = [
 ] as const;
 
 export const DEFAULT_OFFICERS: PetugasWildlife[] = [
-  // Pleton Alpha
-  { id: 'off-1', nama: 'Bambang Sutedjo', nip: '19880412 201201 1 002', pleton: 'Pleton Alpha', jabatan: 'Team Leader', isActive: true },
-  { id: 'off-2', nama: 'Andi Pratama', nip: '19920315 201502 1 004', pleton: 'Pleton Alpha', jabatan: 'Wildlife Operator', isActive: true },
-  { id: 'off-3', nama: 'Dwi Santoso', nip: '19940722 201801 1 003', pleton: 'Pleton Alpha', jabatan: 'Patrol Officer', isActive: true },
-  { id: 'off-4', nama: 'Fajar Nugroho', nip: '19961105 202001 1 005', pleton: 'Pleton Alpha', jabatan: 'Patrol Officer', isActive: true },
-
-  // Pleton Bravo
-  { id: 'off-5', nama: 'Rudi Hartono', nip: '19890518 201301 1 001', pleton: 'Pleton Bravo', jabatan: 'Team Leader', isActive: true },
-  { id: 'off-6', nama: 'Eko Wahyudi', nip: '19930820 201602 1 002', pleton: 'Pleton Bravo', jabatan: 'Wildlife Operator', isActive: true },
-  { id: 'off-7', nama: 'Hendra Gunawan', nip: '19950114 201901 1 004', pleton: 'Pleton Bravo', jabatan: 'Patrol Officer', isActive: true },
-  { id: 'off-8', nama: 'Dimas Aditya', nip: '19970929 202102 1 006', pleton: 'Pleton Bravo', jabatan: 'Patrol Officer', isActive: true },
-
-  // Pleton Charlie
-  { id: 'off-9', nama: 'Agus Setiawan', nip: '19871103 201102 1 001', pleton: 'Pleton Charlie', jabatan: 'Team Leader', isActive: true },
-  { id: 'off-10', nama: 'Surya Saputra', nip: '19910425 201401 1 003', pleton: 'Pleton Charlie', jabatan: 'Wildlife Operator', isActive: true },
-  { id: 'off-11', nama: 'Bayu Tri Laksono', nip: '19941219 201802 1 002', pleton: 'Pleton Charlie', jabatan: 'Patrol Officer', isActive: true },
-  { id: 'off-12', nama: 'Reza Firmansyah', nip: '19980610 202201 1 007', pleton: 'Pleton Charlie', jabatan: 'Patrol Officer', isActive: true },
-
-  // Pleton Delta
-  { id: 'off-13', nama: 'Triyono Budiman', nip: '19860907 201001 1 003', pleton: 'Pleton Delta', jabatan: 'Team Leader', isActive: true },
-  { id: 'off-14', nama: 'Budi Santosa', nip: '19901012 201402 1 005', pleton: 'Pleton Delta', jabatan: 'Wildlife Operator', isActive: true },
-  { id: 'off-15', nama: 'Ahmad Fauzi', nip: '19950330 201902 1 001', pleton: 'Pleton Delta', jabatan: 'Patrol Officer', isActive: true },
-  { id: 'off-16', nama: 'Ilham Ramadhan', nip: '19990218 202301 1 004', pleton: 'Pleton Delta', jabatan: 'Patrol Officer', isActive: true },
-
-  // Petugas Khusus Office Hour
-  { id: 'off-17', nama: 'Ir. Danang Prasetyo, M.Sc', nip: '19850614 200902 1 001', pleton: 'Office Hour', jabatan: 'Wildlife Specialist / Koordinator', isActive: true },
-  { id: 'off-18', nama: 'Rina Anggraini, S.Si', nip: '19920819 201601 2 003', pleton: 'Office Hour', jabatan: 'Wildlife Biologist & Data Analyst', isActive: true },
-  { id: 'off-19', nama: 'Wahyu Hidayat', nip: '19940228 201802 1 002', pleton: 'Office Hour', jabatan: 'Habitat & Operational Support Officer', isActive: true },
+  {
+    id: 'cgk-rachmaditya',
+    nama: 'RACHMADITYA',
+    nik: null,
+    nip_laporan: '20242233',
+    pleton: 'Office Hour',
+    jabatan: 'WILDLIFE HAZARD DEPARTMENT HEAD',
+    role: 'department_head',
+    peran: ['department_head'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-danil',
+    nama: 'MOHAMAD DANIL',
+    nik: null,
+    pleton: 'Pleton Alpha',
+    jabatan: 'WILDLIFE HAZARD SUPERVISOR',
+    role: 'supervisor',
+    peran: ['supervisor'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-kukuh',
+    nama: 'KUKUH BRILIYANDHI',
+    nik: null,
+    pleton: 'Pleton Bravo',
+    jabatan: 'WILDLIFE HAZARD SUPERVISOR',
+    role: 'supervisor',
+    peran: ['supervisor'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-nurjaya',
+    nama: 'NURJAYA',
+    nik: null,
+    pleton: 'Pleton Alpha',
+    jabatan: 'WILDLIFE HAZARD OFFICER',
+    role: 'petugas',
+    peran: ['petugas'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-yudha',
+    nama: 'YUDHA ABADI',
+    nik: null,
+    pleton: 'Pleton Bravo',
+    jabatan: 'WILDLIFE HAZARD OFFICER',
+    role: 'petugas',
+    peran: ['petugas'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-riski',
+    nama: 'M. RISKI R. SIREGAR',
+    nik: null,
+    pleton: 'Pleton Charlie',
+    jabatan: 'WILDLIFE HAZARD OFFICER',
+    role: 'petugas',
+    peran: ['petugas'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-syafrizal',
+    nama: 'M. SYAFRIZAL L. TOBING',
+    nik: null,
+    pleton: 'Pleton Charlie',
+    jabatan: 'WILDLIFE HAZARD OFFICER',
+    role: 'petugas',
+    peran: ['petugas'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-yudistira',
+    nama: 'YUDISTIRA ADY PERMANA',
+    nik: null,
+    pleton: 'Pleton Delta',
+    jabatan: 'WILDLIFE HAZARD OFFICER',
+    role: 'petugas',
+    peran: ['petugas'],
+    jenis_penugasan: 'Tetap',
+    needsNikVerification: true,
+    isActive: true,
+  },
+  {
+    id: 'cgk-rio',
+    nama: 'RIO WIJAYANTO',
+    nik: '20243777',
+    nip_laporan: '20243777',
+    pleton: 'Office Hour',
+    jabatan: 'AIRCRAFT RFF SENIOR CHIEF',
+    role: 'admin',
+    peran: ['admin', 'petugas'],
+    jenis_penugasan: 'Dinamis',
+    needsNikVerification: false,
+    isActive: true,
+  },
 ];
 
 export interface AppState {
@@ -1062,7 +1299,27 @@ export type AuditActionType =
   | 'ROLE_CHANGE'
   | 'ACCOUNT_STATUS_CHANGE'
   | 'LOGOUT'
-  | 'SESSION_TIMEOUT';
+  | 'SESSION_TIMEOUT'
+  | 'LOGIN_BERHASIL'
+  | 'LOGIN_GAGAL'
+  | 'AKUN_TERKUNCI'
+  | 'BUKA_KUNCI'
+  | 'GANTI_PASSWORD'
+  | 'RESET_PASSWORD'
+  | 'AKUN_DIBUAT'
+  | 'AKUN_DIAKTIFKAN'
+  | 'AKUN_DINONAKTIFKAN'
+  | 'UBAH_PERAN'
+  | 'UBAH_PENGATURAN_AUTH'
+  | 'VERIFIKASI_DITOLAK'
+  | 'VERIFIKASI_LAPORAN'
+  | 'SESSION_EXPIRED'
+  | 'UBAH_ROSTER_CONFIG'
+  | 'ATUR_JADWAL_DINAS'
+  | 'HAPUS_JADWAL_DINAS'
+  | 'GENERATE_JADWAL_DINAS'
+  | 'ATUR_PENUGASAN_DINAS'
+  | 'HAPUS_PENUGASAN_DINAS';
 
 export interface AuditLogEntry {
   id: string;
@@ -1402,7 +1659,42 @@ export interface MonthlyReportDraftDocument {
  * BIRD POPULATION PATROL MONITORING TYPES (ICAO DOC 9137 / INJOURNEY CGK)
  * ========================================================================= */
 
-export type UserRole = 'petugas' | 'supervisor' | 'admin';
+export type UserRole = 'petugas' | 'supervisor' | 'department_head' | 'admin';
+
+export function isUnactivatedAccountStatus(status?: string | null): boolean {
+  return status === 'belum_aktif' || status === 'belum_diaktifkan';
+}
+
+export function normalizeUserRoles(
+  profile?: { peran?: UserRole[] | null; role?: UserRole | null } | null
+): UserRole[] {
+  if (!profile) return ['petugas'];
+  const valid: UserRole[] = ['petugas', 'supervisor', 'department_head', 'admin'];
+  const list = Array.isArray(profile.peran) && profile.peran.length > 0
+    ? profile.peran.filter((r): r is UserRole => valid.includes(r))
+    : [];
+  if (list.length > 0) return Array.from(new Set(list));
+  if (profile.role && valid.includes(profile.role)) return [profile.role];
+  return ['petugas'];
+}
+
+export function hasRole(
+  profile: { peran?: UserRole[] | null; role?: UserRole | null } | null | undefined,
+  role: UserRole
+): boolean {
+  if (!profile) return false;
+  return normalizeUserRoles(profile).includes(role);
+}
+
+/**
+ * Only users explicitly holding the 'department_head' role can verify/finalize official reports.
+ * Admin-only accounts cannot perform Department Head verification unless they also have 'department_head'.
+ */
+export function canVerifyReports(
+  profile?: { peran?: UserRole[] | null; role?: UserRole | null } | null
+): boolean {
+  return hasRole(profile, 'department_head');
+}
 
 export interface BirdSpecies {
   id: string; // e.g. 'sp-blekok-sawah'

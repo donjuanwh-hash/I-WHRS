@@ -4,6 +4,8 @@
  * memastikan tidak ada konflik overflow/fixed positioning dari modal atau layout applet.
  */
 
+import { waitForIframeImagesAndPrint } from './wildlifeLogo';
+
 export function printElementToPdf(elementId: string, title: string = 'Laporan Eksekutif Wildlife Hazard Management') {
   const contentEl = document.getElementById(elementId) || document.getElementById('print-container') || document.getElementById('print-report-content');
   if (!contentEl) {
@@ -98,14 +100,5 @@ export function printElementToPdf(elementId: string, title: string = 'Laporan Ek
   doc.write(html);
   doc.close();
 
-  // Berikan jeda sejenak agar stylesheet dan font termuat sempurna sebelum trigger dialog print
-  setTimeout(() => {
-    try {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-    } catch (e) {
-      console.warn('Iframe print error, falling back to window.print():', e);
-      window.print();
-    }
-  }, 400);
+  waitForIframeImagesAndPrint(iframe, () => window.print(), 300);
 }

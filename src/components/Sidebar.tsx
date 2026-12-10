@@ -23,7 +23,7 @@ import {
   Map as MapIcon,
   FileText,
 } from 'lucide-react';
-import { AppState, DEFAULT_OFFICERS, UserRole, WeatherAlertLevel } from '../types';
+import { AppState, DEFAULT_OFFICERS, DinasAktifSummary, UserRole, WeatherAlertLevel } from '../types';
 import { isDateInMonth } from '../utils/calculations';
 import { QuickReportDetailModal, QuickSearchItem } from './QuickReportDetailModal';
 
@@ -57,6 +57,7 @@ interface SidebarProps {
   userRole?: UserRole;
   userPleton?: string;
   userName?: string;
+  dinasAktif?: DinasAktifSummary | null;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -73,6 +74,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isAdmin = false,
   userRole,
   userPleton,
+  dinasAktif,
 }) => {
   const [internalCollapsed, setInternalCollapsed] = useState<boolean>(false);
   const isCollapsed = controlledCollapsed !== undefined ? controlledCollapsed : internalCollapsed;
@@ -355,18 +357,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
           badgeColor: 'bg-[#E8F7F7] text-[#0E6B6E] border border-[#79CDD0]/60 font-bold',
           pillarTag: null,
         },
-        ...(isAdmin
-          ? [
-              {
-                key: 'petugas' as TabKey,
-                label: 'Petugas & Pleton',
-                icon: Users,
-                badge: counts.petugas,
-                badgeColor: 'bg-[#F5F7F9] text-[#263238] border border-[#E5E7EB] font-bold',
-                pillarTag: null,
-              },
-            ]
-          : []),
+        {
+          key: 'petugas' as TabKey,
+          label: isAdmin ? 'Pleton, Jadwal & Akun' : 'Pleton & Jadwal Dinas',
+          icon: Users,
+          badge: dinasAktif?.pletonBertugas
+            ? dinasAktif.pletonBertugas.replace('Pleton ', '')
+            : counts.petugas,
+          badgeColor: dinasAktif?.pletonBertugas
+            ? 'bg-[#E8F7F7] text-[#0E6B6E] border border-[#79CDD0]/60 font-bold'
+            : 'bg-[#F5F7F9] text-[#263238] border border-[#E5E7EB] font-bold',
+          pillarTag: null,
+        },
       ],
     },
     {
@@ -689,6 +691,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span className="font-medium text-[#263238] dark:text-slate-300 truncate">
                 {isAdmin || userRole === 'admin'
                   ? 'Administrator'
+                  : userRole === 'department_head'
+                  ? 'Department Head'
                   : userRole === 'supervisor'
                   ? 'Supervisor'
                   : 'Petugas'}

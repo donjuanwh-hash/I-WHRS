@@ -2,7 +2,6 @@ import React, { useMemo, useState, useEffect, useRef } from 'react';
 import {
   Printer,
   X,
-  Plane,
   ShieldAlert,
   AlertTriangle,
   TrendingUp,
@@ -41,6 +40,7 @@ import {
   calculateRiskScore,
 } from '../utils/calculations';
 import { printElementToPdf } from '../utils/printReport';
+import { getWildlifeLogoUrl } from '../utils/wildlifeLogo';
 
 interface PrintReportModalProps {
   isOpen: boolean;
@@ -380,9 +380,11 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
           {/* 1. KOP SURAT RESMI OTORITAS BANDARA */}
           <div className="border-b-2 border-slate-950 pb-4 flex items-start justify-between gap-6">
             <div className="flex items-center gap-4">
-              <div className="w-14 h-14 bg-slate-950 text-white rounded-2xl flex items-center justify-center font-black shadow-sm shrink-0 print:border print:border-black">
-                <Plane className="w-8 h-8 rotate-[-20deg] text-amber-400 print:text-black" />
-              </div>
+              <img
+                src={getWildlifeLogoUrl()}
+                alt="Logo WHMS Wildlife Hazard CGK"
+                className="w-14 h-14 rounded-xl object-contain bg-white p-0.5 border border-slate-300 shadow-xs shrink-0"
+              />
               <div>
                 <h1 className="text-xs font-black uppercase tracking-widest text-slate-700">
                   PT Angkasa Pura Indonesia • Kantor Cabang Utama

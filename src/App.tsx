@@ -60,6 +60,11 @@ import {
   UserAccountProfile,
   UserRole,
   OfficialReportDocument,
+  AuthPolicySettings,
+  DinasAktifSummary,
+  hasRole,
+  normalizeUserRoles,
+  isUnactivatedAccountStatus,
 } from './types';
 import {
   createEmptyAppState,
@@ -73,7 +78,7 @@ import { getInitialSampleData } from './data/sampleData';
 import { generateAutoNumber } from './utils/calculations';
 import { syncHarianToPopulasi, syncSingleHarianToPopulasi } from './utils/populationSync';
 import { reconcileHarianToPelumpuhan } from './utils/lethalControlParser';
-import { auth, db, getAuthFetchHeaders, testConnection } from './firebase/config';
+import { auth, authFetch, testConnection } from './firebase/config';
 import { recordAuditAction, getAllAuditLogs, exportAuditLogsToCsv } from './utils/auditLogger';
 import {
   saveRecordToCloud,
@@ -111,26 +116,23 @@ import {
 } from './firebase/operationalZoneService';
 import { evaluateWeatherWildlifeAlert, formatWibDateTime } from './utils/weatherWiii';
 import {
-  AUTH_IDLE_TIMEOUT_MS,
+  DEFAULT_AUTH_POLICY,
   clearOperationalLocalCache,
-  ensureOwnerBootstrapProfile,
-  isInitialPasswordExpired,
-  isOwnerEmail,
-  lockExpiredSelfAccount,
+  fetchCurrentSessionMe,
+  fetchDinasAktif,
+  fetchServerStaffDirectory,
+  logoutFromServer,
   maskNik,
-  recordSelfLoginTimestamp,
 } from './firebase/authAccountService';
 import { LoginGateView } from './components/LoginGateView';
 import { ForcePasswordChangeView } from './components/ForcePasswordChangeView';
 import {
   deleteOfficialReportFromCloud,
-  loadOfficialReportsLocalCache,
   saveOfficialReportToCloud,
   saveOfficialReportsLocalCache,
   subscribeOfficialReportsScoped,
 } from './firebase/officialReportService';
-import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { onAuthStateChanged, User } from 'firebase/auth';
 
 // Primary administrator authorized to delete reports across all devices
 export { ADMIN_EMAIL };
@@ -213,32 +215,46 @@ export default function App() {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   };
 
-  // Cloud & Verified Auth Gate State
+  // Server Session & Multi-Role Auth Gate State
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserAccountProfile | null>(null);
+  const [authPolicy, setAuthPolicy] = useState<AuthPolicySettings>(DEFAULT_AUTH_POLICY);
   const [authGateState, setAuthGateState] = useState<
     'loading' | 'unauthenticated' | 'must_change_password' | 'authenticated'
   >('loading');
   const [authGateError, setAuthGateError] = useState<string | null>(null);
-  const lastRecordedLoginUidRef = useRef<string | null>(null);
   const lastActivityAtRef = useRef<number>(Date.now());
   const [cloudStatus, setCloudStatus] = useState<'connected' | 'syncing' | 'error' | 'offline'>('connected');
   const [dismissBanner, setDismissBanner] = useState<boolean>(false);
+  const [dinasAktif, setDinasAktif] = useState<DinasAktifSummary | null>(null);
+  const [serverEpochOffsetMs, setServerEpochOffsetMs] = useState<number>(0);
 
-  const userRole: UserRole = userProfile?.role || 'petugas';
-  const isAdmin =
-    authGateState === 'authenticated' &&
-    (userRole === 'admin' ||
-      (Boolean(currentUser?.email) &&
-        isOwnerEmail(currentUser?.email) &&
-        Boolean(currentUser?.emailVerified)));
+  const refreshDinasAktif = useCallback(async () => {
+    try {
+      const dinas = await fetchDinasAktif();
+      setDinasAktif(dinas);
+      setServerEpochOffsetMs(dinas.serverEpochMs - Date.now());
+    } catch {
+      // ignore transient offline fetch
+    }
+  }, []);
+
+  const userRoles = useMemo(() => normalizeUserRoles(userProfile), [userProfile]);
+  const isAdmin = authGateState === 'authenticated' && hasRole(userProfile, 'admin');
+  const userRole: UserRole = isAdmin
+    ? 'admin'
+    : userRoles.includes('department_head')
+    ? 'department_head'
+    : userRoles.includes('supervisor')
+    ? 'supervisor'
+    : 'petugas';
 
   const auditActor = useMemo(() => {
-    if (!currentUser) return null;
+    if (!userProfile) return null;
     return {
-      displayName: userProfile?.nama || currentUser.displayName || null,
-      email: currentUser.email || userProfile?.email || null,
-      uid: currentUser.uid,
+      displayName: userProfile.nama || currentUser?.displayName || null,
+      email: userProfile.email || currentUser?.email || (userProfile.nik ? `${userProfile.nik}@whu.internal` : null),
+      uid: userProfile.uid,
     };
   }, [currentUser, userProfile]);
 
@@ -270,6 +286,7 @@ export default function App() {
       setOperationalZonePolygons(cached.polygons || []);
       setOperationalZoneVersions(cached.versions || []);
     }
+    if (!auth.currentUser) return;
     try {
       const res = await fetchOperationalZonesLazy();
       setOperationalZonePolygons(res.polygons);
@@ -399,14 +416,14 @@ export default function App() {
 
   const fetchLiveWeatherWiii = useCallback(
     async (force = false) => {
-      if (authGateState !== 'authenticated' || !auth.currentUser) return;
+      if (authGateState !== 'authenticated') return;
       if (weatherFetchingRef.current) return;
       weatherFetchingRef.current = true;
       setWeatherLoading(true);
       try {
-        const headers = await getAuthFetchHeaders({ Accept: 'application/json' });
-        const res = await fetch(`/api/weather/wiii${force ? '?force=true' : ''}`, {
-          headers,
+        const res = await authFetch(`/api/weather/wiii${force ? '?force=true' : ''}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
         });
         const data = (await res.json().catch(() => null)) as WeatherApiBundle | null;
 
@@ -417,7 +434,9 @@ export default function App() {
             saveWeatherOfflineCache({ bundle: data, history: merged });
             return merged;
           });
-          saveWeatherObservationToCloud(data.current).catch(() => {});
+          if (auth.currentUser) {
+            saveWeatherObservationToCloud(data.current).catch(() => {});
+          }
           if (force) {
             showToast(
               `Cuaca WIII diperbarui (${data.current.sourceDetail || data.current.source})`
@@ -517,6 +536,12 @@ export default function App() {
     if (cachedWeather?.bundle) setWeatherBundle(cachedWeather.bundle);
     if (cachedWeather?.history?.length) {
       setWeatherHistory((prev) => mergeWeatherHistoryList(cachedWeather.history!, prev));
+    }
+
+    if (!auth.currentUser) {
+      return () => {
+        active = false;
+      };
     }
 
     fetchWeatherObservationsFromCloud(240).then((items) => {
@@ -671,144 +696,91 @@ function mergeCollection<T extends { id: string }>(
   return Array.from(map.values());
 }
 
-  // 1. Mandatory Auth Gate & Live /users/{uid} Profile Enforcement
-  useEffect(() => {
-    let unsubUserDoc: (() => void) | null = null;
-
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (unsubUserDoc) {
-        unsubUserDoc();
-        unsubUserDoc = null;
+  const applyAuthenticatedProfile = useCallback(
+    (profile: UserAccountProfile, policy?: AuthPolicySettings) => {
+      if (policy) {
+        setAuthPolicy(policy);
       }
+      setUserProfile(profile);
+      setAuthGateError(null);
 
-      setCurrentUser(user);
-
-      if (!user) {
-        lastRecordedLoginUidRef.current = null;
-        setUserProfile(null);
-        setAppState(createEmptyAppState());
-        setAuthGateState('unauthenticated');
+      const st = profile.status || profile.accountStatus;
+      if (profile.mustChangePassword || profile.wajib_ganti_password || isUnactivatedAccountStatus(st)) {
+        setAuthGateState('must_change_password');
         return;
       }
 
-      setAuthGateState('loading');
+      lastActivityAtRef.current = Date.now();
+      setAuthGateState('authenticated');
+      setCurrentTab(intendedTabRef.current);
+    },
+    []
+  );
 
-      // Primary Owner Bootstrap if Google account donjuanwh@gmail.com signs in before /users doc exists
-      if (isOwnerEmail(user.email) && user.emailVerified) {
-        try {
-          await ensureOwnerBootstrapProfile(user.uid, user.email!, user.displayName);
-        } catch (err) {
-          console.warn('Owner bootstrap check warning:', err);
-        }
+  // 1. Mandatory Server Cookie Session Gate + Back-Forward Cache (bfcache) Guard
+  useEffect(() => {
+    let mounted = true;
+
+    const verifyServerSession = async (showSpinner = false) => {
+      if (showSpinner && mounted) {
+        setAuthGateState('loading');
       }
-
-      const userRef = doc(db, 'users', user.uid);
-      unsubUserDoc = onSnapshot(
-        userRef,
-        async (snap) => {
-          if (!snap.exists()) {
-            clearOperationalLocalCache();
-            setAppState(createEmptyAppState());
-            setUserProfile(null);
-            setAuthGateError(
-              'Akun Anda belum terdaftar pada daftar personel Pleton WHU. Hubungi Administrator.'
-            );
-            await signOut(auth).catch(() => {});
-            return;
-          }
-
-          const profile = snap.data() as UserAccountProfile;
-
-          if (profile.accountStatus === 'nonaktif') {
-            clearOperationalLocalCache();
-            setAppState(createEmptyAppState());
-            setUserProfile(null);
-            setAuthGateError(
-              'Akun Anda berstatus nonaktif. Hubungi Administrator Pleton WHU untuk mengaktifkan kembali.'
-            );
-            await signOut(auth).catch(() => {});
-            return;
-          }
-
-          if (isInitialPasswordExpired(profile)) {
-            await lockExpiredSelfAccount(user.uid);
-            clearOperationalLocalCache();
-            setAppState(createEmptyAppState());
-            setUserProfile(null);
-            setAuthGateError(
-              'Kata sandi awal Anda telah melewati batas 7 hari tanpa diganti sehingga akun dikunci otomatis. Hubungi Administrator untuk membuka kunci & mereset kata sandi.'
-            );
-            await signOut(auth).catch(() => {});
-            return;
-          }
-
-          if (profile.accountStatus === 'terkunci') {
-            clearOperationalLocalCache();
-            setAppState(createEmptyAppState());
-            setUserProfile(null);
-            setAuthGateError(
-              'Akun Anda sedang terkunci sementara atau melewati batas ganti kata sandi 7 hari. Tunggu 15 menit atau hubungi Administrator untuk membuka kunci.'
-            );
-            await signOut(auth).catch(() => {});
-            return;
-          }
-
-          setUserProfile(profile);
-          setAuthGateError(null);
-
-          if (profile.mustChangePassword || profile.accountStatus === 'belum_diaktifkan') {
-            setAuthGateState('must_change_password');
-            return;
-          }
-
-          // Active verified session
-          lastActivityAtRef.current = Date.now();
-          setAuthGateState('authenticated');
-
-          // Deep-link restoration respecting RBAC
-          const targetTab = intendedTabRef.current;
-          if (targetTab === 'petugas' && profile.role !== 'admin') {
-            setCurrentTab('dashboard');
-          } else {
-            setCurrentTab(targetTab);
-          }
-
-          if (lastRecordedLoginUidRef.current !== user.uid) {
-            lastRecordedLoginUidRef.current = user.uid;
-            recordSelfLoginTimestamp(user.uid).catch(() => {});
-            recordAuditAction(
-              {
-                action: 'LOGIN_SUCCESS',
-                module: 'auth',
-                recordId: user.uid,
-                recordSummary: `Login berhasil (${profile.role} · ${profile.pleton} · NIK ${maskNik(profile.nik)})`,
-              },
-              {
-                displayName: profile.nama || user.displayName || 'Personel WHU',
-                email: user.email || profile.email || '',
-                uid: user.uid,
-              }
-            ).catch(() => {});
-          }
-        },
-        async (err) => {
-          console.error('Auth profile snapshot error:', err);
-          clearOperationalLocalCache();
-          setAppState(createEmptyAppState());
-          setUserProfile(null);
-          setAuthGateError('Gagal memverifikasi profil akun di server. Silakan masuk kembali.');
-          await signOut(auth).catch(() => {});
+      const res = await fetchCurrentSessionMe();
+      if (!mounted) return;
+      if (res.policy) {
+        setAuthPolicy(res.policy);
+      }
+      if (!res.authenticated || !res.user) {
+        clearOperationalLocalCache();
+        setAppState(createEmptyAppState());
+        setUserProfile(null);
+        setDinasAktif(null);
+        setAuthGateState('unauthenticated');
+        if (res.code === 'SESSION_EXPIRED' || res.code === 'SESSION_IDLE_EXPIRED') {
+          setAuthGateError('Sesi Anda telah berakhir. Silakan masuk kembali.');
+        } else if (res.code === 'USER_DISABLED' || res.code === 'USER_LOCKED') {
+          setAuthGateError('Akses akun dinonaktifkan atau terkunci. Hubungi Administrator.');
         }
-      );
+        return;
+      }
+      applyAuthenticatedProfile(res.user, res.policy);
+    };
+
+    verifyServerSession(true);
+
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      if (mounted) setCurrentUser(user);
     });
 
-    return () => {
-      unsubAuth();
-      if (unsubUserDoc) unsubUserDoc();
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        verifyServerSession(true);
+      }
     };
-  }, []);
 
-  // 2. Operational Hydration & Role-Scoped Cloud Subscriptions ONLY after verified auth
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        verifyServerSession(false);
+      }
+    };
+
+    window.addEventListener('pageshow', handlePageShow);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    const periodicTimer = window.setInterval(() => {
+      verifyServerSession(false);
+    }, 60 * 1000);
+
+    return () => {
+      mounted = false;
+      unsubAuth();
+      window.removeEventListener('pageshow', handlePageShow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(periodicTimer);
+    };
+  }, [applyAuthenticatedProfile]);
+
+  // 2. Operational Hydration, Server Staff Directory Sync & Role-Scoped Cloud Subscriptions
   useEffect(() => {
     if (authGateState !== 'authenticated' || !userProfile) return;
 
@@ -840,9 +812,35 @@ function mergeCollection<T extends { id: string }>(
       });
     });
 
+    // Always hydrate authoritative personnel directory & Dinas Aktif from server SQLite
+    fetchServerStaffDirectory()
+      .then((staffList) => {
+        if (!active || !staffList.length) return;
+        setAppState((prev) => ({
+          ...prev,
+          officers: staffList,
+        }));
+      })
+      .catch(() => {});
+
+    refreshDinasAktif();
+    const dinasTimer = window.setInterval(() => {
+      if (active) refreshDinasAktif();
+    }, 60 * 1000);
+
+
+    if (!auth.currentUser) {
+      setCloudStatus('connected');
+      return () => {
+        active = false;
+        window.clearInterval(dinasTimer);
+        unsubOfficialReports();
+      };
+    }
+
     testConnection();
 
-    if (userProfile.role === 'admin') {
+    if (hasRole(userProfile, 'admin')) {
       seedInitialDataIfNeeded(appState);
     }
 
@@ -934,12 +932,13 @@ function mergeCollection<T extends { id: string }>(
 
     return () => {
       active = false;
+      window.clearInterval(dinasTimer);
       unsubFirestore();
       unsubOfficialReports();
     };
-  }, [authGateState, userProfile?.uid, userProfile?.role, userProfile?.pleton]);
+  }, [authGateState, userProfile?.uid, userProfile?.role, userProfile?.pleton, refreshDinasAktif]);
 
-  // 3. Session Inactivity Timeout (8 Hours)
+  // 3. Session Inactivity Timeout (Dynamic from Server Policy, default 8 Hours)
   useEffect(() => {
     if (authGateState !== 'authenticated') return;
 
@@ -950,26 +949,18 @@ function mergeCollection<T extends { id: string }>(
     const events = ['pointerdown', 'keydown', 'scroll', 'touchstart', 'mousemove'];
     events.forEach((evt) => window.addEventListener(evt, bumpActivity, { passive: true }));
 
+    const idleTimeoutMs = Math.max(15, authPolicy.idle_timeout_minutes || 480) * 60 * 1000;
+
     const intervalId = window.setInterval(async () => {
-      if (Date.now() - lastActivityAtRef.current >= AUTH_IDLE_TIMEOUT_MS) {
-        if (auditActor) {
-          await recordAuditAction(
-            {
-              action: 'SESSION_TIMEOUT',
-              module: 'auth',
-              recordId: auditActor.uid || 'session',
-              recordSummary: 'Sesi diakhiri otomatis karena tidak aktif selama 8 jam',
-            },
-            auditActor
-          ).catch(() => {});
-        }
+      if (Date.now() - lastActivityAtRef.current >= idleTimeoutMs) {
         clearOperationalLocalCache();
         setAppState(createEmptyAppState());
         setUserProfile(null);
+        setAuthGateState('unauthenticated');
         setAuthGateError(
-          'Sesi Anda telah berakhir otomatis karena tidak aktif selama 8 jam. Silakan masuk kembali.'
+          'Sesi Anda telah berakhir otomatis karena tidak aktif. Silakan masuk kembali.'
         );
-        await signOut(auth).catch(() => {});
+        await logoutFromServer();
       }
     }, 30 * 1000);
 
@@ -977,7 +968,7 @@ function mergeCollection<T extends { id: string }>(
       events.forEach((evt) => window.removeEventListener(evt, bumpActivity));
       window.clearInterval(intervalId);
     };
-  }, [authGateState, auditActor]);
+  }, [authGateState, authPolicy.idle_timeout_minutes]);
 
   // Sync state to LocalStorage
   const updateAppState = (updater: (prev: AppState) => AppState) => {
@@ -990,22 +981,13 @@ function mergeCollection<T extends { id: string }>(
 
   const handleSignOut = async () => {
     try {
-      if (auditActor) {
-        await recordAuditAction(
-          {
-            action: 'LOGOUT',
-            module: 'auth',
-            recordId: auditActor.uid || 'session',
-            recordSummary: 'Pengguna keluar dari sesi operasional WHU',
-          },
-          auditActor
-        ).catch(() => {});
-      }
       clearOperationalLocalCache();
       setAppState(createEmptyAppState());
       setUserProfile(null);
+      setDinasAktif(null);
       setAuthGateError(null);
-      await signOut(auth);
+      setAuthGateState('unauthenticated');
+      await logoutFromServer();
     } catch (err: any) {
       console.error('Sign-out error:', err);
     }
@@ -2128,10 +2110,13 @@ function mergeCollection<T extends { id: string }>(
     );
   }
 
-  if (authGateState === 'unauthenticated' || !currentUser) {
+  if (authGateState === 'unauthenticated' || !userProfile) {
     return (
       <LoginGateView
         externalError={authGateError}
+        onAuthenticated={(profile, policy) => {
+          applyAuthenticatedProfile(profile, policy);
+        }}
         onLoginAuditEvent={(info) => {
           recordAuditAction(
             {
@@ -2153,19 +2138,9 @@ function mergeCollection<T extends { id: string }>(
     return (
       <ForcePasswordChangeView
         profile={userProfile}
-        onPasswordChanged={(updated) => {
-          setUserProfile(updated);
-          setAuthGateState('authenticated');
-          lastActivityAtRef.current = Date.now();
-          recordAuditAction(
-            {
-              action: 'PASSWORD_CHANGE',
-              module: 'auth',
-              recordId: updated.uid,
-              recordSummary: `Aktivasi akun & ganti sandi awal berhasil (${updated.nama} · NIK ${maskNik(updated.nik)})`,
-            },
-            { displayName: updated.nama, email: updated.email || '', uid: updated.uid }
-          ).catch(() => {});
+        policy={authPolicy}
+        onPasswordChanged={(updated, policy) => {
+          applyAuthenticatedProfile(updated, policy);
           showToast('Kata sandi berhasil diperbarui. Selamat bertugas!');
         }}
         onLogout={handleSignOut}
@@ -2203,6 +2178,8 @@ function mergeCollection<T extends { id: string }>(
             handleLazyLoadKkop();
             setIsKkopAdminOpen(true);
           }}
+          dinasAktif={dinasAktif}
+          serverEpochOffsetMs={serverEpochOffsetMs}
         />
       </div>
 
@@ -2213,6 +2190,7 @@ function mergeCollection<T extends { id: string }>(
             isAdmin={isAdmin}
             userRole={userRole}
             userPleton={userProfile?.pleton}
+            dinasAktif={dinasAktif}
             onOpenDeviceAccess={() => setIsDeviceAccessOpen(true)}
             onDismiss={() => setDismissBanner(true)}
           />
@@ -2234,6 +2212,7 @@ function mergeCollection<T extends { id: string }>(
           userRole={userRole}
           userPleton={userProfile?.pleton}
           userName={userProfile?.nama}
+          dinasAktif={dinasAktif}
         />
 
         <main ref={mainContentRef} className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-2 sm:p-3.5 lg:p-4 pb-20 md:pb-6">
@@ -2358,6 +2337,8 @@ function mergeCollection<T extends { id: string }>(
                   initialModalAction={harianModalTrigger}
                   onClearModalAction={() => setHarianModalTrigger(null)}
                   operationalZonePolygons={operationalZonePolygons}
+                  dinasAktif={dinasAktif}
+                  serverEpochOffsetMs={serverEpochOffsetMs}
                 />
               )}
 
@@ -2379,6 +2360,8 @@ function mergeCollection<T extends { id: string }>(
                   onBlockedDelete={handleBlockedDelete}
                   onSyncPelumpuhanFromHarian={handleSyncPelumpuhanFromHarian}
                   operationalZonePolygons={operationalZonePolygons}
+                  dinasAktif={dinasAktif}
+                  serverEpochOffsetMs={serverEpochOffsetMs}
                 />
               )}
 
@@ -2507,13 +2490,20 @@ function mergeCollection<T extends { id: string }>(
                 />
               )}
 
-              {/* 1.4 MANAJEMEN PETUGAS & PLETON (Administrator Only) */}
-              {currentTab === 'petugas' && isAdmin && (
+              {/* 1.4 PLETON, ROSTER, JADWAL DINAS & MANAJEMEN AKUN */}
+              {currentTab === 'petugas' && (
                 <OfficersView
                   officers={appState.officers || DEFAULT_OFFICERS}
                   isAdmin={isAdmin}
+                  currentUserProfile={userProfile}
+                  dinasAktif={dinasAktif}
+                  serverEpochOffsetMs={serverEpochOffsetMs}
+                  activeMonth={activeMonth}
+                  onDinasRefresh={refreshDinasAktif}
                   onSaveOfficer={handleSaveOfficer}
                   onDeleteOfficer={handleDeleteOfficer}
+                  onSyncOfficers={(list) => updateAppState((prev) => ({ ...prev, officers: list }))}
+                  onPolicyUpdated={(nextPolicy) => setAuthPolicy(nextPolicy)}
                   onBlockedDelete={handleBlockedDelete}
                   onNotify={showToast}
                 />
@@ -2534,11 +2524,7 @@ function mergeCollection<T extends { id: string }>(
               {/* LAPORAN RESMI WHU (WOR / WSR / WHR) */}
               {currentTab === 'laporan-resmi' && userProfile && (
                 <OfficialReportsView
-                  reports={
-                    (appState.officialReports && appState.officialReports.length > 0)
-                      ? appState.officialReports
-                      : loadOfficialReportsLocalCache()
-                  }
+                  reports={appState.officialReports || []}
                   appState={appState}
                   userProfile={userProfile}
                   userRole={userRole}
@@ -2547,15 +2533,28 @@ function mergeCollection<T extends { id: string }>(
                   zoneConfigVersion={
                     operationalZoneVersions[0]?.versi_baru
                       ? `Konfigurasi Zona ${operationalZoneVersions[0].versi_baru}`
-                      : 'Konfigurasi Zona v1'
+                      : ''
                   }
-                  onSaveReport={async (report: OfficialReportDocument) => {
-                    await saveOfficialReportToCloud(report);
+                  onSyncReport={(saved: OfficialReportDocument) => {
                     setAppState((prev) => {
                       const list = [...(prev.officialReports || [])];
-                      const idx = list.findIndex((x) => x.id === report.id);
-                      if (idx >= 0) list[idx] = report;
-                      else list.unshift(report);
+                      const idx = list.findIndex((x) => x.id === saved.id);
+                      if (idx >= 0) list[idx] = saved;
+                      else list.unshift(saved);
+                      saveOfficialReportsLocalCache(list);
+                      return { ...prev, officialReports: list };
+                    });
+                  }}
+                  onSaveReport={async (
+                    report: OfficialReportDocument,
+                    options?: { revisionReason?: string }
+                  ) => {
+                    const saved = await saveOfficialReportToCloud(report, options);
+                    setAppState((prev) => {
+                      const list = [...(prev.officialReports || [])];
+                      const idx = list.findIndex((x) => x.id === saved.id);
+                      if (idx >= 0) list[idx] = saved;
+                      else list.unshift(saved);
                       saveOfficialReportsLocalCache(list);
                       return { ...prev, officialReports: list };
                     });
@@ -2563,11 +2562,12 @@ function mergeCollection<T extends { id: string }>(
                       {
                         action: 'SAVE',
                         module: 'official_reports',
-                        recordId: report.id,
-                        recordSummary: `${report.reportType} ${report.documentNumber} (${report.status})`,
+                        recordId: saved.id,
+                        recordSummary: `${saved.reportType} ${saved.documentNumber} (${saved.status})`,
                       },
                       auditActor
                     ).catch(() => {});
+                    return saved;
                   }}
                   onDeleteReport={async (reportId: string) => {
                     await deleteOfficialReportFromCloud(reportId);

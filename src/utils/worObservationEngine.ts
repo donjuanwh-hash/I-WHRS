@@ -7,13 +7,18 @@ import {
 import {
   OfficialReportDocument,
   TriStateField,
+  WorRecapMatrix,
   WorReportData,
   WorZoneCode,
   WorZoneEntry,
   WorZoneSpeciesItem,
+  computeWorRecapMatrix,
+  createEmptyWorData,
   getSpeciesIdentityKey,
 } from '../types/officialReports';
+import { MasterBurungBab2Item } from '../data/masterBurungBab2';
 import { extractSpeciesCountsFromNarrative } from './populationSync';
+import { getWildlifeLogoUrl } from './wildlifeLogo';
 
 export interface WorZoneDefinitionV1 {
   zoneCode: WorZoneCode;
@@ -111,6 +116,7 @@ export interface WorFindingDetail {
   jumlah: number;
   perilaku: string;
   subAreaTitik: string;
+  isUnregistered?: boolean;
 }
 
 export interface WorComputedZoneRow {
@@ -199,7 +205,7 @@ export function formatShiftDisplay(shift?: string): string {
   const norm = normalizeShift(shift);
   if (norm.toLowerCase().includes('malam')) return 'Dinas Malam (20.00 - 08.00)';
   if (norm.toLowerCase().includes('pagi')) return 'Dinas Pagi (08.00 - 20.00)';
-  return shift?.trim() || '-';
+  return shift?.trim() || 'Belum diisi';
 }
 
 export function computePatrolDurationMinutes(start?: string, end?: string): number | null {
@@ -391,6 +397,7 @@ export function computeUnifiedWorMetrics(
         jumlah: qty,
         perilaku: (spItem.perilaku || '').trim(),
         subAreaTitik: (spItem.lokasiDetail || '').trim(),
+        isUnregistered: spItem.isUnregistered,
       });
 
       let recap = recapAcc.get(key);
@@ -426,7 +433,9 @@ export function computeUnifiedWorMetrics(
     const upayaTitik = Math.max(0, Number(z.upayaTitik) || 0);
     const upayaLabel =
       statusPengamatan === 'Tidak diamati (di luar rute)'
-        ? '-'
+        ? 'Tidak diamati'
+        : statusPengamatan === 'Belum diamati'
+        ? ''
         : `${upayaMenit} mnt / ${upayaTitik} ttk`;
 
     const isFilled = statusPengamatan !== 'Belum diamati';
@@ -497,7 +506,7 @@ export function computeUnifiedWorMetrics(
     unobservedZoneCount,
     allNihilOrZero,
     liveBarText: `Total: ${totalPopulasiTeramati} ekor | Zona terisi: ${filledZoneCount}/6`,
-    closingLineText: `Total Populasi Teramati: ${totalPopulasiTeramati} ekor (Konfigurasi Zona v1)`,
+    closingLineText: `Total Populasi Teramati: ${totalPopulasiTeramati} ekor`,
   };
 }
 
@@ -537,7 +546,7 @@ const INDO_MONTHS_SHORT = [
 
 export function formatHariTanggalIndo(dateStr?: string | null): string {
   const raw = (dateStr || '').trim();
-  if (!raw) return '-';
+  if (!raw) return '';
   const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!m) return raw;
   const y = Number(m[1]);
@@ -552,7 +561,7 @@ export function formatHariTanggalIndo(dateStr?: string | null): string {
 
 export function formatShortDateIndo(dateStr?: string | null): string {
   const raw = (dateStr || '').trim();
-  if (!raw) return '-';
+  if (!raw) return '';
   const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!m) return raw;
   const y = Number(m[1]);
@@ -563,7 +572,7 @@ export function formatShortDateIndo(dateStr?: string | null): string {
 
 export function formatWaktuLaporanDisplay(raw?: string | null): string {
   const val = (raw || '').trim();
-  if (!val) return '-';
+  if (!val) return '';
   const m = val.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2})[:.](\d{2})/);
   if (m) {
     return `${formatShortDateIndo(m[1])}, ${m[2]}.${m[3]} WIB`;
@@ -593,6 +602,7 @@ export interface WorPdfViewModel {
   koordinatRadius: string;
 
   metrics: UnifiedWorMetrics;
+  recapMatrix?: WorRecapMatrix;
 
   kondisiVegetasi: string;
   kondisiDrainase: string;
@@ -613,6 +623,7 @@ export interface WorPdfViewModel {
   verifikatorNama: string;
   verifikatorNip: string;
   verifikatorJabatan: string;
+  verifikatorVerifiedAtWib?: string;
   pelaporNama: string;
   pelaporNip: string;
   pelaporJabatan: string;
@@ -627,15 +638,25 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function renderPdfFieldHtml(val?: string | null, unfilledLabel = 'Belum diisi'): string {
+  const t = (val || '').trim();
+  if (!t || t === '-' || t === 'Belum diisi') {
+    return `<span style="color:#64748b;font-style:italic;">${escapeHtml(unfilledLabel)}</span>`;
+  }
+  if (t === 'Nihil') {
+    return `<span>Nihil</span>`;
+  }
+  return `<span>${escapeHtml(t)}</span>`;
+}
+
 function triStateDisplay(field?: TriStateField | null): string {
-  if (!field || field.mode === 'unfilled') return '-';
+  if (!field || field.mode === 'unfilled') return '';
   if (field.mode === 'nihil') return 'Nihil';
-  return (field.value || '').trim() || '-';
+  return (field.value || '').trim();
 }
 
 function cleanVal(val?: string | null): string {
-  const t = (val || '').trim();
-  return t || '-';
+  return (val || '').trim();
 }
 
 function lookupOfficerNip(
@@ -644,22 +665,29 @@ function lookupOfficerNip(
   profile?: UserAccountProfile | null
 ): string {
   const cleanName = (name || '').trim().toLowerCase();
-  if (!cleanName) return '-';
+  if (!cleanName) return '';
   const matched = officers.find((o) => o.nama.trim().toLowerCase() === cleanName);
+  if (matched?.nip_laporan?.trim()) return matched.nip_laporan.trim();
   if (matched?.nip?.trim()) return matched.nip.trim();
   if (matched?.nik?.trim()) return matched.nik.trim();
-  if (profile && profile.nama.trim().toLowerCase() === cleanName && profile.nik) {
-    return profile.nik.trim();
+  if (profile && profile.nama.trim().toLowerCase() === cleanName) {
+    return (profile.nip_laporan || profile.nik || '').trim();
   }
-  return '-';
+  return '';
 }
 
 export function buildWorPdfViewModelFromOfficialDoc(
   doc: OfficialReportDocument,
-  options?: { printDateWib?: string; statusOverride?: string }
+  options?: {
+    printDateWib?: string;
+    statusOverride?: string;
+    masterSpecies?: MasterBurungBab2Item[];
+    needsDraftWatermark?: boolean;
+  }
 ): WorPdfViewModel {
   const wor = (doc.isFrozen && doc.frozenData?.worData ? doc.frozenData.worData : doc.worData)!;
   const metrics = computeUnifiedWorMetrics(wor);
+  const recapMatrix = computeWorRecapMatrix(wor, options?.masterSpecies || []);
 
   const effectiveWaktuLaporan =
     doc.isFrozen && doc.frozenData?.waktuLaporanWib
@@ -681,41 +709,40 @@ export function buildWorPdfViewModelFromOfficialDoc(
       ? `${mulai} WIB`
       : selesai
       ? `${selesai} WIB`
-      : '-';
+      : '';
 
   const autoDur = computePatrolDurationMinutes(mulai, selesai);
   const durMin =
     wor.durasiPatroliMenit !== null && wor.durasiPatroliMenit !== undefined
       ? wor.durasiPatroliMenit
       : autoDur;
-  const durasiPatroli = durMin !== null && durMin >= 0 ? `${durMin} menit` : '-';
+  const durasiPatroli = durMin !== null && durMin >= 0 ? `${durMin} menit` : '';
 
-  // Weather + Temp binding
   const snaps = (wor.weatherSnapshots || []).filter(Boolean);
   const lastSnap = snaps[snaps.length - 1];
   const cuacaVal =
-    triStateDisplay(wor.kondisiCuaca) !== '-'
-      ? triStateDisplay(wor.kondisiCuaca)
-      : lastSnap?.kondisiCuaca?.trim() || '';
+    triStateDisplay(wor.kondisiCuaca) || lastSnap?.kondisiCuaca?.trim() || '';
   const suhuVal =
-    triStateDisplay(wor.suhuKelembaban) !== '-'
-      ? triStateDisplay(wor.suhuKelembaban)
-      : lastSnap?.suhuC !== null && lastSnap?.suhuC !== undefined
+    triStateDisplay(wor.suhuKelembaban) ||
+    (lastSnap?.suhuC !== null && lastSnap?.suhuC !== undefined
       ? `${lastSnap.suhuC}°C${lastSnap.kelembabanPct !== null && lastSnap.kelembabanPct !== undefined ? ` / RH ${lastSnap.kelembabanPct}%` : ''}`
-      : '';
-  const visVal =
-    triStateDisplay(wor.jarakPandang) !== '-'
-      ? `Vis ${triStateDisplay(wor.jarakPandang)}`
-      : lastSnap?.jarakPandangText
-      ? `Vis ${lastSnap.jarakPandangText}`
-      : '';
+      : '');
+  const visDisplay = triStateDisplay(wor.jarakPandang);
+  const visVal = visDisplay
+    ? `Vis ${visDisplay}`
+    : lastSnap?.jarakPandangText
+    ? `Vis ${lastSnap.jarakPandangText}`
+    : '';
   const cuacaSuhuParts = [cuacaVal, suhuVal, visVal].filter(Boolean);
-  const cuacaSuhu = cuacaSuhuParts.length > 0 ? cuacaSuhuParts.join(' / ') : '-';
+  const cuacaSuhu = cuacaSuhuParts.length > 0 ? cuacaSuhuParts.join(' / ') : '';
+
+  const rawPelaporNama = cleanVal(doc.pelapor?.nama);
+  const safePelaporNama = rawPelaporNama.toLowerCase() === 'petugas whu' ? '' : rawPelaporNama;
 
   const personelPod =
     wor.personelBertugas && wor.personelBertugas.length > 0
       ? wor.personelBertugas.join(', ')
-      : cleanVal(doc.pelapor?.nama);
+      : safePelaporNama;
 
   const vegetasiField =
     wor.kondisiVegetasiRumput && wor.kondisiVegetasiRumput.mode !== 'unfilled'
@@ -725,15 +752,15 @@ export function buildWorPdfViewModelFromOfficialDoc(
   const coordText = triStateDisplay(wor.koordLatLong);
   const radText = triStateDisplay(wor.radiusAktif);
   const koordinatRadius = [
-    coordText !== '-' ? `Koordinat: ${coordText}` : '',
-    radText !== '-' ? `Radius: ${radText}` : '',
+    coordText ? `Koordinat: ${coordText}` : '',
+    radText ? `Radius: ${radText}` : '',
   ]
     .filter(Boolean)
     .join(' · ');
 
   const nl = wor.nonLethal;
   const formatNl = (checked?: boolean, detail?: string) =>
-    checked ? (detail?.trim() ? `Dilakukan (${detail.trim()})` : 'Dilakukan') : '-';
+    checked ? (detail?.trim() ? `Dilakukan (${detail.trim()})` : 'Dilakukan') : '';
 
   const extraNonLethal: string[] = [];
   if (nl.klaksonSirene) extraNonLethal.push('Klakson / Sirene Kendaraan');
@@ -746,25 +773,29 @@ export function buildWorPdfViewModelFromOfficialDoc(
   const sl = wor.selectiveLethal;
   const selectiveLethal =
     sl.status === 'dilakukan'
-      ? `Dilakukan — Spesies: ${cleanVal(sl.spesies)}, Jumlah: ${sl.jumlah ?? '-'} ekor, Metode: ${cleanVal(sl.metode)}, Pelaksana/Izin: ${cleanVal(sl.izinPelaksana)}`
+      ? `Dilakukan — Spesies: ${cleanVal(sl.spesies) || 'Belum diisi'}, Jumlah: ${sl.jumlah ?? 'Belum diisi'} ekor, Metode: ${cleanVal(sl.metode) || 'Belum diisi'}, Pelaksana/Izin: ${cleanVal(sl.izinPelaksana) || 'Belum diisi'}`
       : sl.status === 'tidak_dilakukan'
-      ? 'Nihil / Tidak ada selective lethal control yang dilakukan'
-      : '-';
+      ? 'Nihil'
+      : '';
 
   const statusLabel = options?.statusOverride || doc.status || 'Draft';
+  const kesimpulanShift = wor.nihilTemuanKeseluruhan
+    ? cleanVal(wor.kesimpulanNarasi) || 'Nihil temuan satwa pada seluruh zona yang diamati'
+    : cleanVal(wor.kesimpulanNarasi);
 
   return {
-    documentNumber: doc.documentNumber || '-',
+    documentNumber: doc.documentNumber || '',
     waktuLaporan: formatWaktuLaporanDisplay(effectiveWaktuLaporan),
     tglCetak,
     statusLabel,
-    needsDraftWatermark: statusLabel !== 'Tervalidasi',
+    needsDraftWatermark:
+      options?.needsDraftWatermark ?? (statusLabel !== 'Tervalidasi' || !doc.verifikator?.nama?.trim()),
 
     hariTanggal: formatHariTanggalIndo(wor.tanggalPatroli),
     waktuPatroli,
     pleton: cleanVal(wor.pleton || doc.pleton),
     durasiPatroli,
-    dinasShift: wor.shiftDinas ? formatShiftDisplay(wor.shiftDinas) : '-',
+    dinasShift: wor.shiftDinas ? formatShiftDisplay(wor.shiftDinas) : '',
     cuacaSuhu,
     petugasPod: personelPod,
     kendaraanUnit: triStateDisplay(wor.kendaraanUnit),
@@ -775,6 +806,7 @@ export function buildWorPdfViewModelFromOfficialDoc(
     koordinatRadius,
 
     metrics,
+    recapMatrix,
 
     kondisiVegetasi: triStateDisplay(vegetasiField),
     kondisiDrainase: triStateDisplay(wor.kondisiDrainaseGenangan),
@@ -789,15 +821,16 @@ export function buildWorPdfViewModelFromOfficialDoc(
     extraNonLethal,
     selectiveLethal,
 
-    kesimpulanShift: cleanVal(wor.kesimpulanNarasi),
+    kesimpulanShift,
     rencanaMitigasi: cleanVal(wor.tindakLanjutMitigasi),
 
-    verifikatorNama: doc.verifikator?.nama?.trim() || '-',
-    verifikatorNip: doc.verifikator?.nip?.trim() || '-',
-    verifikatorJabatan: doc.verifikator?.jabatan?.trim() || 'Wildlife Hazard Department Head',
-    pelaporNama: doc.pelapor?.nama?.trim() || '-',
-    pelaporNip: doc.pelapor?.nip?.trim() || '-',
-    pelaporJabatan: doc.pelapor?.jabatan?.trim() || 'Person on Duty (POD) Unit WHU',
+    verifikatorNama: cleanVal(doc.verifikator?.nama),
+    verifikatorNip: cleanVal(doc.verifikator?.nip),
+    verifikatorJabatan: cleanVal(doc.verifikator?.jabatan) || 'Wildlife Hazard Department Head',
+    verifikatorVerifiedAtWib: cleanVal(doc.verifikator?.verifiedAtWib),
+    pelaporNama: safePelaporNama,
+    pelaporNip: cleanVal(doc.pelapor?.nip),
+    pelaporJabatan: cleanVal(doc.pelapor?.jabatan) || 'Person on Duty (POD) Unit WHU',
   };
 }
 
@@ -812,7 +845,14 @@ export function buildWorPdfViewModelFromHarian(
 ): WorPdfViewModel {
   const officers = options?.officers || [];
   const profile = options?.currentUserProfile || null;
+  const canonicalZones = resolveCanonicalWorZones(record);
   const metrics = computeUnifiedWorMetrics(record);
+  const worShape = {
+    ...createEmptyWorData(record.pleton || ''),
+    zones: canonicalZones,
+    weatherSnapshots: [],
+  };
+  const recapMatrix = computeWorRecapMatrix(worShape, []);
 
   const nowIso = new Date().toISOString();
   const printDate = options?.printDateWib || formatShortDateIndo(nowIso.slice(0, 10));
@@ -824,21 +864,21 @@ export function buildWorPdfViewModelFromHarian(
       ? `${mulai} – ${selesai} WIB`
       : mulai
       ? `${mulai} WIB`
-      : '-';
+      : '';
 
   const autoDur = computePatrolDurationMinutes(mulai, selesai);
   const durMin =
     record.durasi_menit !== undefined && record.durasi_menit !== null
       ? record.durasi_menit
       : autoDur;
-  const durasiPatroli = durMin !== null && durMin >= 0 ? `${durMin} menit` : '-';
+  const durasiPatroli = durMin !== null && durMin >= 0 ? `${durMin} menit` : '';
 
   const cuacaPart = (record.cuaca || '').trim();
   const suhuPart = (record.suhu || '').trim();
   const cuacaSuhu =
     cuacaPart && suhuPart
       ? `${cuacaPart} / ${suhuPart}`
-      : cuacaPart || suhuPart || '-';
+      : cuacaPart || suhuPart || '';
 
   const coordText =
     typeof record.latitude === 'number' && typeof record.longitude === 'number'
@@ -854,7 +894,7 @@ export function buildWorPdfViewModelFromHarian(
 
   const nl = record.non_lethal || {};
   const formatNl = (checked?: boolean, detail?: string) =>
-    checked ? (detail?.trim() ? `Dilakukan (${detail.trim()})` : 'Dilakukan') : '-';
+    checked ? (detail?.trim() ? `Dilakukan (${detail.trim()})` : 'Dilakukan') : '';
 
   const extraNonLethal: string[] = [];
   if (nl.klaksonSirene) extraNonLethal.push('Klakson / Sirene Kendaraan');
@@ -862,47 +902,48 @@ export function buildWorPdfViewModelFromHarian(
   if (nl.penangkapanRelokasi) extraNonLethal.push('Penangkapan & Relokasi');
   if (nl.lainnyaDetail?.trim()) extraNonLethal.push(`Lainnya: ${nl.lainnyaDetail.trim()}`);
 
-  let selectiveLethal = '-';
+  let selectiveLethal = '';
   if (record.has_pelumpuhan && record.pelumpuhan_data) {
-    selectiveLethal = `Dilakukan — Spesies: ${cleanVal(record.pelumpuhan_data.jenis_satwa)}, Jumlah: ${record.pelumpuhan_data.jumlah ?? '-'} ekor, Metode: ${cleanVal(record.pelumpuhan_data.metode)}`;
+    selectiveLethal = `Dilakukan — Spesies: ${cleanVal(record.pelumpuhan_data.jenis_satwa) || 'Belum diisi'}, Jumlah: ${record.pelumpuhan_data.jumlah ?? 'Belum diisi'} ekor, Metode: ${cleanVal(record.pelumpuhan_data.metode) || 'Belum diisi'}`;
   } else if (record.selective_lethal?.status === 'dilakukan') {
-    selectiveLethal = `Dilakukan — Spesies: ${cleanVal(record.selective_lethal.spesies)}, Jumlah: ${record.selective_lethal.jumlah ?? '-'} ekor, Metode: ${cleanVal(record.selective_lethal.metode)}, Pelaksana/Izin: ${cleanVal(record.selective_lethal.izinPelaksana)}`;
+    selectiveLethal = `Dilakukan — Spesies: ${cleanVal(record.selective_lethal.spesies) || 'Belum diisi'}, Jumlah: ${record.selective_lethal.jumlah ?? 'Belum diisi'} ekor, Metode: ${cleanVal(record.selective_lethal.metode) || 'Belum diisi'}, Pelaksana/Izin: ${cleanVal(record.selective_lethal.izinPelaksana) || 'Belum diisi'}`;
   } else if (record.selective_lethal?.status === 'tidak_dilakukan') {
-    selectiveLethal = 'Nihil / Tidak ada selective lethal control yang dilakukan';
+    selectiveLethal = 'Nihil';
   }
 
   const isValidated = Boolean(record.verified_by_nama?.trim()) || record.status === 'Closed';
   const statusLabel = isValidated ? 'Tervalidasi' : 'Draft';
 
-  const pelaporNama = (record.pic || record.created_by_nama || profile?.nama || '').trim() || '-';
+  const rawPelapor = (record.pic || record.created_by_nama || profile?.nama || '').trim();
+  const pelaporNama = rawPelapor.toLowerCase() === 'petugas whu' ? '' : rawPelapor;
   const pelaporNip = lookupOfficerNip(pelaporNama, officers, profile);
-  const verifikatorNama = (record.verified_by_nama || '').trim() || '-';
+  const verifikatorNama = (record.verified_by_nama || '').trim();
   const verifikatorNip =
     (record.verified_by_nip || '').trim() ||
-    (verifikatorNama !== '-' ? lookupOfficerNip(verifikatorNama, officers, profile) : '-');
+    (verifikatorNama ? lookupOfficerNip(verifikatorNama, officers, profile) : '');
 
   const waktuLaporan =
     record.tanggal && mulai
       ? `${formatShortDateIndo(record.tanggal)}, ${mulai.replace(':', '.')} WIB`
       : record.tanggal
       ? formatShortDateIndo(record.tanggal)
-      : '-';
+      : '';
 
   return {
-    documentNumber: docNumber || record.nomor || '-',
+    documentNumber: docNumber || record.nomor || '',
     waktuLaporan,
     tglCetak: printDate,
     statusLabel,
-    needsDraftWatermark: statusLabel !== 'Tervalidasi',
+    needsDraftWatermark: statusLabel !== 'Tervalidasi' || !verifikatorNama,
 
     hariTanggal: formatHariTanggalIndo(record.tanggal),
     waktuPatroli,
     pleton: cleanVal(record.pleton || profile?.pleton),
     durasiPatroli,
-    dinasShift: record.shift ? formatShiftDisplay(record.shift) : '-',
+    dinasShift: record.shift ? formatShiftDisplay(record.shift) : '',
     cuacaSuhu,
     petugasPod: pelaporNama,
-    kendaraanUnit: '-',
+    kendaraanUnit: '',
     situasiOperasional: cleanVal(record.situasi_operasional || record.temuan),
 
     ruteAreaPatroli: cleanVal(record.rute_area || record.zona),
@@ -910,6 +951,7 @@ export function buildWorPdfViewModelFromHarian(
     koordinatRadius,
 
     metrics,
+    recapMatrix,
 
     kondisiVegetasi: cleanVal(record.kondisi_vegetasi),
     kondisiDrainase: cleanVal(record.kondisi_drainase),
@@ -930,6 +972,7 @@ export function buildWorPdfViewModelFromHarian(
     verifikatorNama,
     verifikatorNip,
     verifikatorJabatan: 'Wildlife Hazard Department Head',
+    verifikatorVerifiedAtWib: cleanVal(record.verified_at),
     pelaporNama,
     pelaporNip,
     pelaporJabatan: 'Person on Duty (POD) Unit WHU',
@@ -944,10 +987,10 @@ function renderSectionTitleHtml(title: string): string {
   `;
 }
 
-function renderFooterBar(pageNum: number, totalPages: number): string {
+function renderFooterBar(pageNum: number, totalPages: number, includeBmkg = false): string {
   return `
     <div style="border-top:1px solid #cbd5e1;padding-top:4px;margin-top:auto;display:flex;justify-content:space-between;align-items:center;font-size:7.6px;color:#64748b;">
-      <span>Dokumen Resmi Airside Safety - Wildlife Hazard Management Program (ICAO Annex 14 / Doc 9137)</span>
+      <span>Dokumen Resmi Airside Safety - Wildlife Hazard Management Program (ICAO Annex 14 / Doc 9137)${includeBmkg ? ' · Sumber: BMKG' : ''}</span>
       <span style="font-weight:600;color:#334155;white-space:nowrap;">Halaman ${pageNum} dari ${totalPages}</span>
     </div>
   `;
@@ -957,7 +1000,8 @@ function wrapFixedA4Page(
   bodyHtml: string,
   pageNum: number,
   totalPages: number,
-  needsDraftWatermark: boolean
+  needsDraftWatermark: boolean,
+  includeBmkg = false
 ): string {
   const watermarkHtml = needsDraftWatermark
     ? `
@@ -975,30 +1019,45 @@ function wrapFixedA4Page(
       : 'page-break-after:auto;break-after:auto;';
 
   return `
-    <div class="whu-a4-page" style="position:relative;width:210mm;min-height:279mm;max-height:282mm;padding:7mm 9mm;margin:0 auto 10px auto;background:#ffffff;color:#0f172a;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;font-family:'Plus Jakarta Sans',ui-sans-serif,system-ui,-apple-system,sans-serif;border:1px solid #cbd5e1;overflow:hidden;${pageBreakStyle}">
+    <div class="whu-a4-page" style="position:relative;width:210mm;min-height:279mm;padding:7mm 9mm;margin:0 auto 10px auto;background:#ffffff;color:#0f172a;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;font-family:'Plus Jakarta Sans',ui-sans-serif,system-ui,-apple-system,sans-serif;border:1px solid #cbd5e1;${pageBreakStyle}">
       ${watermarkHtml}
       <div style="position:relative;z-index:10;flex:1;">
         ${bodyHtml}
       </div>
       <div style="position:relative;z-index:10;margin-top:5px;">
-        ${renderFooterBar(pageNum, totalPages)}
+        ${renderFooterBar(pageNum, totalPages, includeBmkg)}
       </div>
     </div>
   `;
 }
 
 /**
- * Renders the canonical 2-page A4 Portrait WOR PDF HTML matching the attached
- * WHU_PATROL_2026_12_0001_WOR layout with zero split table rows and live data binding.
+ * Renders the canonical A4 Portrait WOR PDF HTML with:
+ * - No legacy "Spesies" count column per zone
+ * - No middle "Rekap Spesies Lintas Zona" table
+ * - No "(Konfigurasi Zona v1)" or "-" placeholders
+ * - Bab VII Rekapitulasi Matriks Lintas Zona (Master BAB 2) with BD on unobserved zones
+ * - Clean 2-to-3 page flow with Pengesahan intact at the end
  */
 export function renderWorOfficial2PageHtml(
   vm: WorPdfViewModel,
-  logoUrl = '/assets/aistudio/Logo_WHMS_dengan_Siluet_Satwa_liar-dikompresi_98931e87.jpg'
+  logoUrl = getWildlifeLogoUrl()
 ): string {
   const m = vm.metrics;
+  const zoneOrder: WorZoneCode[] = ['Z1', 'Z2', 'Z3', 'Z4', 'Z5', 'Z6'];
+  const recapMatrix: WorRecapMatrix =
+    vm.recapMatrix ||
+    computeWorRecapMatrix(
+      {
+        ...createEmptyWorData(vm.pleton || ''),
+        zones: resolveCanonicalWorZones(m.zones as any),
+        weatherSnapshots: [],
+      },
+      []
+    );
   const totalFindingsCount = m.zonesWithFindings.reduce((acc, z) => acc + z.findings.length, 0);
-  // Keep Page 1 compact so no table row or section splits across Page 1 and Page 2.
-  const placeSection4OnPage2 = totalFindingsCount > 5 || m.recapSpecies.length > 5;
+  const matrixRowsCount = recapMatrix.rows.length;
+  const includeBmkg = Boolean(recapMatrix.usedBmkgSource);
 
   const page1Header = `
     <div style="margin-bottom:5px;">
@@ -1015,8 +1074,8 @@ export function renderWorOfficial2PageHtml(
             <div style="font-size:8px;font-weight:800;color:#b45309;margin-top:1px;">WILDLIFE HAZARD MANAGEMENT UNIT (WHU)</div>
             <div style="font-size:7.1px;color:#475569;margin-top:1px;">STANDAR OPERASIONAL: ICAO ANNEX 14 &amp; DOC 9137 PART 3 | KP 434 DIRJEN HUBUD</div>
           </td>
-          <td style="width:64px;vertical-align:middle;text-align:right;padding-bottom:4px;">
-            <img src="${escapeHtml(logoUrl)}" alt="Logo WHU CGK" style="width:48px;height:48px;object-fit:contain;border-radius:9999px;border:1.5px solid #cbd5e1;" />
+          <td style="width:66px;vertical-align:middle;text-align:right;padding-bottom:4px;">
+            <img src="${escapeHtml(logoUrl)}" alt="Logo WHMS Wildlife Hazard CGK" style="width:52px;height:52px;object-fit:contain;border-radius:6px;background:#ffffff;border:1px solid #cbd5e1;padding:2px;" />
           </td>
         </tr>
       </table>
@@ -1028,18 +1087,18 @@ export function renderWorOfficial2PageHtml(
       </div>
 
       <div style="margin-top:3.5px;padding-bottom:3.5px;border-bottom:1px solid #cbd5e1;text-align:center;font-size:7.7px;color:#334155;">
-        No. Dokumen: <strong>${escapeHtml(vm.documentNumber)}</strong>
+        No. Dokumen: <strong>${renderPdfFieldHtml(vm.documentNumber)}</strong>
         <span style="margin:0 4px;color:#94a3b8;">|</span>
-        Waktu Laporan: <strong>${escapeHtml(vm.waktuLaporan)}</strong>
+        Waktu Laporan: <strong>${renderPdfFieldHtml(vm.waktuLaporan)}</strong>
         <span style="margin:0 4px;color:#94a3b8;">|</span>
-        Tgl Cetak: <strong>${escapeHtml(vm.tglCetak)}</strong>
+        Tgl Cetak: <strong>${renderPdfFieldHtml(vm.tglCetak)}</strong>
         <span style="margin:0 4px;color:#94a3b8;">|</span>
         Status: <strong style="color:${vm.statusLabel === 'Tervalidasi' ? '#15803d' : '#b45309'};">${escapeHtml(vm.statusLabel)}</strong>
       </div>
     </div>
   `;
 
-  const page2Header = `
+  const renderContinuationHeader = (pageNum: number) => `
     <div style="border-bottom:1.5px solid #cbd5e1;padding-bottom:4px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;font-size:8px;color:#64748b;">
       <div>
         <span style="font-weight:700;color:#334155;">PT ANGKASA PURA INDONESIA</span>
@@ -1047,7 +1106,7 @@ export function renderWorOfficial2PageHtml(
         <span style="font-weight:700;color:#0369a1;">WOR — WILDLIFE OBSERVATION REPORT</span>
       </div>
       <div style="font-weight:600;color:#334155;">
-        No. ${escapeHtml(vm.documentNumber)} (Hal. 2)
+        No. ${renderPdfFieldHtml(vm.documentNumber)} (Hal. ${pageNum})
       </div>
     </div>
   `;
@@ -1058,34 +1117,31 @@ export function renderWorOfficial2PageHtml(
       <table style="width:100%;border-collapse:collapse;font-size:8px;border:1px solid #cbd5e1;">
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;width:18%;background:#f8fafc;font-weight:700;">Hari / Tanggal</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;width:32%;">${escapeHtml(vm.hariTanggal)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;width:32%;">${renderPdfFieldHtml(vm.hariTanggal)}</td>
           <td style="padding:3px 6px;border:1px solid #cbd5e1;width:18%;background:#f8fafc;font-weight:700;">Waktu Patroli</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;width:32%;">${escapeHtml(vm.waktuPatroli)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;width:32%;">${renderPdfFieldHtml(vm.waktuPatroli)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Pleton</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.pleton)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.pleton)}</td>
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Durasi Patroli</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.durasiPatroli)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.durasiPatroli)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Dinas Shift</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.dinasShift)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.dinasShift)}</td>
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Cuaca / Suhu</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.cuacaSuhu)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.cuacaSuhu)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Petugas POD</td>
-          <td ${vm.kendaraanUnit !== '-' ? '' : 'colspan="3"'} style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.petugasPod)}</td>
-          ${
-            vm.kendaraanUnit !== '-'
-              ? `<td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Kendaraan / Unit</td><td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.kendaraanUnit)}</td>`
-              : ''
-          }
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.petugasPod)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Kendaraan / Unit</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.kendaraanUnit)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Situasi Operasional</td>
-          <td colspan="3" style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.situasiOperasional)}</td>
+          <td colspan="3" style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.situasiOperasional)}</td>
         </tr>
       </table>
     </div>
@@ -1097,34 +1153,51 @@ export function renderWorOfficial2PageHtml(
       <table style="width:100%;border-collapse:collapse;font-size:8px;border:1px solid #cbd5e1;">
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;width:24%;background:#f8fafc;font-weight:700;">Rute Area Patroli</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.ruteAreaPatroli)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.ruteAreaPatroli)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Fokus Grid</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.fokusGrid)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.fokusGrid)}</td>
         </tr>
-        ${
-          vm.koordinatRadius
-            ? `<tr style="break-inside:avoid;page-break-inside:avoid;"><td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Koordinat &amp; Radius Aktif</td><td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.koordinatRadius)}</td></tr>`
-            : ''
-        }
+        <tr style="break-inside:avoid;page-break-inside:avoid;">
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Koordinat &amp; Radius Aktif</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.koordinatRadius)}</td>
+        </tr>
       </table>
     </div>
   `;
 
   const zoneTableRowsHtml = m.zones
-    .map(
-      (z) => `
+    .map((z) => {
+      const isUnobserved =
+        z.statusPengamatan === 'Belum diamati' ||
+        z.statusPengamatan === 'Tidak diamati (di luar rute)';
+      const statusHtml =
+        z.statusPengamatan === 'Ada temuan'
+          ? `<span style="font-weight:700;color:#0369a1;">Ada temuan</span>`
+          : z.statusPengamatan === 'Nihil satwa'
+          ? `<span style="font-weight:600;color:#15803d;">Nihil</span>`
+          : `<span style="color:#64748b;font-style:italic;">${escapeHtml(z.statusPengamatan)}</span>`;
+      const upayaHtml =
+        z.statusPengamatan === 'Tidak diamati (di luar rute)'
+          ? `<span style="color:#64748b;font-style:italic;">Tidak diamati</span>`
+          : z.upayaLabel
+          ? escapeHtml(z.upayaLabel)
+          : `<span style="color:#64748b;font-style:italic;">Belum diisi</span>`;
+      const subtotalHtml = isUnobserved
+        ? `<span style="color:#64748b;font-style:italic;">BD</span>`
+        : `${z.subtotalEkor} ekor`;
+
+      return `
       <tr style="break-inside:avoid;page-break-inside:avoid;">
-        <td style="padding:3px 5px;border:1px solid #cbd5e1;font-weight:800;width:6%;text-align:center;">${escapeHtml(z.zoneCode)}</td>
-        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:34%;">${escapeHtml(z.areaZona)}</td>
-        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:23%;font-weight:${z.statusPengamatan === 'Ada temuan' ? '700' : '500'};color:${z.statusPengamatan === 'Ada temuan' ? '#0369a1' : z.statusPengamatan === 'Nihil satwa' ? '#15803d' : '#334155'};">${escapeHtml(z.statusPengamatan)}</td>
-        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:16%;font-variant-numeric:tabular-nums;">${escapeHtml(z.upayaLabel)}</td>
-        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:9%;text-align:center;font-variant-numeric:tabular-nums;">${z.speciesCount}</td>
-        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:12%;text-align:right;font-weight:700;font-variant-numeric:tabular-nums;">${z.subtotalEkor} ekor</td>
+        <td style="padding:3px 5px;border:1px solid #cbd5e1;font-weight:800;width:7%;text-align:center;">${escapeHtml(z.zoneCode)}</td>
+        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:39%;">${escapeHtml(z.areaZona)}</td>
+        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:24%;">${statusHtml}</td>
+        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:18%;font-variant-numeric:tabular-nums;">${upayaHtml}</td>
+        <td style="padding:3px 6px;border:1px solid #cbd5e1;width:12%;text-align:right;font-weight:700;font-variant-numeric:tabular-nums;">${subtotalHtml}</td>
       </tr>
-    `
-    )
+    `;
+    })
     .join('');
 
   const zoneFindingsHtml =
@@ -1140,7 +1213,7 @@ export function renderWorOfficial2PageHtml(
             ${z.findings
               .map(
                 (f) =>
-                  `${escapeHtml(f.spesies)} (${f.jumlah} ekor` +
+                  `${escapeHtml(f.spesies)}${f.isUnregistered ? ' <span style="color:#b45309;font-weight:700;">(*) belum terdaftar di BAB 2</span>' : ''} (${f.jumlah} ekor` +
                   `${f.perilaku ? `, aktivitas: ${escapeHtml(f.perilaku)}` : ''}` +
                   `${f.subAreaTitik ? `, lokasi: ${escapeHtml(f.subAreaTitik)}` : ''}` +
                   `)`
@@ -1154,29 +1227,6 @@ export function renderWorOfficial2PageHtml(
     `
       : '';
 
-  const recapRowsHtml =
-    m.recapSpecies.length > 0
-      ? m.recapSpecies
-          .map(
-            (r) => `
-          <tr style="break-inside:avoid;page-break-inside:avoid;">
-            <td style="padding:3px 5px;border:1px solid #cbd5e1;text-align:center;width:7%;">${r.no}</td>
-            <td style="padding:3px 6px;border:1px solid #cbd5e1;font-weight:600;width:43%;">${escapeHtml(r.spesies)}</td>
-            <td style="padding:3px 6px;border:1px solid #cbd5e1;text-align:center;font-weight:700;width:16%;font-variant-numeric:tabular-nums;">${r.totalEkor} ekor</td>
-            <td style="padding:3px 6px;border:1px solid #cbd5e1;width:34%;">${escapeHtml(r.sebaranZona)}</td>
-          </tr>
-        `
-          )
-          .join('')
-      : `
-        <tr style="break-inside:avoid;page-break-inside:avoid;">
-          <td style="padding:3px 5px;border:1px solid #cbd5e1;text-align:center;width:7%;">-</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;width:43%;">Nihil temuan satwa di seluruh zona</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;text-align:center;font-weight:700;width:16%;">0 ekor</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;width:34%;">-</td>
-        </tr>
-      `;
-
   const section3Html = `
     <div>
       ${renderSectionTitleHtml('III. HASIL OBSERVASI TEMUAN SATWA LIAR')}
@@ -1187,7 +1237,6 @@ export function renderWorOfficial2PageHtml(
             <th style="padding:3.5px 6px;border:1px solid #334155;text-align:left;">Area Zona</th>
             <th style="padding:3.5px 6px;border:1px solid #334155;text-align:left;">Status Pengamatan</th>
             <th style="padding:3.5px 6px;border:1px solid #334155;text-align:left;">Upaya (Durasi/Titik)</th>
-            <th style="padding:3.5px 6px;border:1px solid #334155;text-align:center;">Spesies</th>
             <th style="padding:3.5px 6px;border:1px solid #334155;text-align:right;">Subtotal</th>
           </tr>
         </thead>
@@ -1198,22 +1247,8 @@ export function renderWorOfficial2PageHtml(
 
       ${zoneFindingsHtml}
 
-      <table style="width:100%;border-collapse:collapse;font-size:7.8px;border:1px solid #cbd5e1;margin-top:5px;break-inside:avoid;page-break-inside:avoid;">
-        <thead>
-          <tr style="background:#0f172a;color:#ffffff;">
-            <th style="padding:3.5px 5px;border:1px solid #334155;text-align:center;">No</th>
-            <th style="padding:3.5px 6px;border:1px solid #334155;text-align:left;">Rekap Spesies Lintas Zona</th>
-            <th style="padding:3.5px 6px;border:1px solid #334155;text-align:center;">Total</th>
-            <th style="padding:3.5px 6px;border:1px solid #334155;text-align:left;">Sebaran Zona</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${recapRowsHtml}
-        </tbody>
-      </table>
-
       <div style="margin-top:4px;font-size:8.4px;font-weight:800;color:#0284c7;">
-        ${escapeHtml(m.closingLineText)}
+        Total Populasi Teramati: ${m.totalPopulasiTeramati} ekor
       </div>
     </div>
   `;
@@ -1224,23 +1259,23 @@ export function renderWorOfficial2PageHtml(
       <table style="width:100%;border-collapse:collapse;font-size:8px;border:1px solid #cbd5e1;">
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;width:26%;background:#f8fafc;font-weight:700;">Kondisi Vegetasi / Rumput</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.kondisiVegetasi)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.kondisiVegetasi)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Kondisi Drainase / Genangan</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.kondisiDrainase)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.kondisiDrainase)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Potensi Wildlife Attractant</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.potensiAttractant)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.potensiAttractant)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Habitat Management</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.habitatManagement)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.habitatManagement)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:3px 6px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;">Area Perhatian Khusus</td>
-          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${escapeHtml(vm.areaPerhatianKhusus)}</td>
+          <td style="padding:3px 6px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.areaPerhatianKhusus)}</td>
         </tr>
       </table>
     </div>
@@ -1253,10 +1288,10 @@ export function renderWorOfficial2PageHtml(
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:4px 7px;border:1px solid #cbd5e1;width:26%;background:#f8fafc;font-weight:700;vertical-align:top;">5.1 Non-Lethal Control</td>
           <td style="padding:4px 7px;border:1px solid #cbd5e1;line-height:1.4;">
-            <div>Mobile Dispersal: <strong>${escapeHtml(vm.mobileDispersal)}</strong></div>
-            <div>Auditory Deterrent: <strong>${escapeHtml(vm.auditoryDeterrent)}</strong></div>
-            <div>Visual Deterrent: <strong>${escapeHtml(vm.visualDeterrent)}</strong></div>
-            <div>Flyway Monitoring: <strong>${escapeHtml(vm.flywayMonitoring)}</strong></div>
+            <div>Mobile Dispersal: <strong>${renderPdfFieldHtml(vm.mobileDispersal)}</strong></div>
+            <div>Auditory Deterrent: <strong>${renderPdfFieldHtml(vm.auditoryDeterrent)}</strong></div>
+            <div>Visual Deterrent: <strong>${renderPdfFieldHtml(vm.visualDeterrent)}</strong></div>
+            <div>Flyway Monitoring: <strong>${renderPdfFieldHtml(vm.flywayMonitoring)}</strong></div>
             ${
               vm.extraNonLethal.length > 0
                 ? `<div style="margin-top:2px;color:#334155;">Tindakan Tambahan: ${escapeHtml(vm.extraNonLethal.join('; '))}</div>`
@@ -1266,7 +1301,7 @@ export function renderWorOfficial2PageHtml(
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:4px 7px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;vertical-align:top;">5.2 Selective Lethal</td>
-          <td style="padding:4px 7px;border:1px solid #cbd5e1;">${escapeHtml(vm.selectiveLethal)}</td>
+          <td style="padding:4px 7px;border:1px solid #cbd5e1;">${renderPdfFieldHtml(vm.selectiveLethal)}</td>
         </tr>
       </table>
     </div>
@@ -1278,13 +1313,85 @@ export function renderWorOfficial2PageHtml(
       <table style="width:100%;border-collapse:collapse;font-size:8px;border:1px solid #cbd5e1;">
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:4px 7px;border:1px solid #cbd5e1;width:26%;background:#f8fafc;font-weight:700;vertical-align:top;">Kesimpulan Shift</td>
-          <td style="padding:4px 7px;border:1px solid #cbd5e1;white-space:pre-wrap;">${escapeHtml(vm.kesimpulanShift)}</td>
+          <td style="padding:4px 7px;border:1px solid #cbd5e1;white-space:pre-wrap;">${renderPdfFieldHtml(vm.kesimpulanShift)}</td>
         </tr>
         <tr style="break-inside:avoid;page-break-inside:avoid;">
           <td style="padding:4px 7px;border:1px solid #cbd5e1;background:#f8fafc;font-weight:700;vertical-align:top;">Rencana Mitigasi</td>
-          <td style="padding:4px 7px;border:1px solid #cbd5e1;white-space:pre-wrap;">${escapeHtml(vm.rencanaMitigasi)}</td>
+          <td style="padding:4px 7px;border:1px solid #cbd5e1;white-space:pre-wrap;">${renderPdfFieldHtml(vm.rencanaMitigasi)}</td>
         </tr>
       </table>
+    </div>
+  `;
+
+  const formatMatrixCell = (val: number | 'BD' | undefined) => {
+    if (val === 'BD' || val === undefined) {
+      return `<span style="color:#64748b;font-style:italic;">BD</span>`;
+    }
+    return `<span style="font-variant-numeric:tabular-nums;">${val}</span>`;
+  };
+
+  const matrixBodyHtml =
+    recapMatrix.rows.length > 0
+      ? recapMatrix.rows
+          .map(
+            (r, idx) => `
+          <tr style="break-inside:avoid;page-break-inside:avoid;">
+            <td style="padding:2.5px 4px;border:1px solid #cbd5e1;text-align:center;">${idx + 1}</td>
+            <td style="padding:2.5px 5px;border:1px solid #cbd5e1;font-weight:600;">
+              ${escapeHtml(r.displayLabel)}${r.isUnregistered ? ` <span style="color:#b45309;font-size:7px;font-weight:700;">(*) belum terdaftar di BAB 2</span>` : ''}
+            </td>
+            <td style="padding:2.5px 5px;border:1px solid #cbd5e1;">${escapeHtml(r.kategoriRisikoBab2)}</td>
+            ${zoneOrder
+              .map(
+                (zc) =>
+                  `<td style="padding:2.5px 4px;border:1px solid #cbd5e1;text-align:center;">${formatMatrixCell(r.countsByZone[zc])}</td>`
+              )
+              .join('')}
+            <td style="padding:2.5px 5px;border:1px solid #cbd5e1;text-align:right;font-weight:700;font-variant-numeric:tabular-nums;">${r.totalEkor} ekor</td>
+          </tr>
+        `
+          )
+          .join('')
+      : `
+        <tr style="break-inside:avoid;page-break-inside:avoid;">
+          <td colspan="10" style="padding:4px 6px;border:1px solid #cbd5e1;text-align:center;color:#64748b;font-style:italic;">
+            ${recapMatrix.observedZoneCount > 0 ? 'Nihil temuan satwa pada zona yang sudah diamati.' : 'Belum ada zona berstatus Sudah diamati.'}
+          </td>
+        </tr>
+      `;
+
+  const section7Html = `
+    <div style="break-inside:avoid;page-break-inside:avoid;">
+      ${renderSectionTitleHtml('VII. REKAPITULASI MATRIKS LINTAS ZONA (MASTER BAB 2)')}
+      <table style="width:100%;border-collapse:collapse;font-size:7.6px;border:1px solid #cbd5e1;">
+        <thead>
+          <tr style="background:#0f172a;color:#ffffff;">
+            <th style="padding:3px 4px;border:1px solid #334155;text-align:center;width:5%;">No</th>
+            <th style="padding:3px 5px;border:1px solid #334155;text-align:left;width:28%;">Jenis Satwa</th>
+            <th style="padding:3px 5px;border:1px solid #334155;text-align:left;width:16%;">Risiko BAB 2</th>
+            ${zoneOrder.map((zc) => `<th style="padding:3px 4px;border:1px solid #334155;text-align:center;width:6%;">${zc}</th>`).join('')}
+            <th style="padding:3px 5px;border:1px solid #334155;text-align:right;width:15%;">Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${matrixBodyHtml}
+        </tbody>
+        <tfoot>
+          <tr style="background:#f8fafc;font-weight:800;break-inside:avoid;page-break-inside:avoid;">
+            <td colspan="3" style="padding:3px 5px;border:1px solid #cbd5e1;text-align:right;">Total per Zona</td>
+            ${zoneOrder
+              .map(
+                (zc) =>
+                  `<td style="padding:3px 4px;border:1px solid #cbd5e1;text-align:center;">${formatMatrixCell(recapMatrix.zoneTotals[zc])}</td>`
+              )
+              .join('')}
+            <td style="padding:3px 5px;border:1px solid #cbd5e1;text-align:right;color:#0369a1;font-variant-numeric:tabular-nums;">${recapMatrix.totalPopulasiTeramati} ekor</td>
+          </tr>
+        </tfoot>
+      </table>
+      <div style="margin-top:2.5px;font-size:7.1px;color:#64748b;">
+        Keterangan: <em>BD</em> = Belum diamati / Tidak diamati (di luar rute), tidak dihitung sebagai Nihil (0).
+      </div>
     </div>
   `;
 
@@ -1297,12 +1404,17 @@ export function renderWorOfficial2PageHtml(
         <div style="font-size:8px;color:#334155;margin-top:2px;">
           ${escapeHtml(vm.verifikatorJabatan)}
         </div>
-        <div style="height:34px;"></div>
+        <div style="font-size:7.4px;color:#64748b;margin-top:1px;">
+          Waktu Verifikasi: ${renderPdfFieldHtml(vm.verifikatorVerifiedAtWib, 'Belum diverifikasi')}
+        </div>
+        <div style="height:26px;display:flex;align-items:flex-end;font-size:7.4px;">
+          ${vm.verifikatorNama ? `<span style="color:#15803d;font-weight:600;">[Terverifikasi Department Head]</span>` : ''}
+        </div>
         <div style="font-size:9px;font-weight:800;color:#0f172a;">
-          ( ${escapeHtml(vm.verifikatorNama !== '-' ? vm.verifikatorNama.toUpperCase() : '-')} )
+          ( ${vm.verifikatorNama ? escapeHtml(vm.verifikatorNama.toUpperCase()) : renderPdfFieldHtml('', 'Belum diverifikasi')} )
         </div>
         <div style="font-size:8px;color:#475569;margin-top:2px;">
-          NIP: ${escapeHtml(vm.verifikatorNip)}
+          NIP: ${renderPdfFieldHtml(vm.verifikatorNip, 'Belum diverifikasi')}
         </div>
       </div>
 
@@ -1313,27 +1425,45 @@ export function renderWorOfficial2PageHtml(
         <div style="font-size:8px;color:#334155;margin-top:2px;">
           ${escapeHtml(vm.pelaporJabatan)}
         </div>
-        <div style="height:34px;"></div>
+        <div style="font-size:7.4px;color:#64748b;margin-top:1px;">
+          Waktu Laporan: ${renderPdfFieldHtml(vm.waktuLaporan)}
+        </div>
+        <div style="height:26px;display:flex;align-items:flex-end;font-size:7.4px;">
+          ${vm.pelaporNama ? `<span style="color:#0e6b6e;font-weight:600;">[Tertanda secara elektronik oleh akun terautentikasi]</span>` : ''}
+        </div>
         <div style="font-size:9px;font-weight:800;color:#0f172a;">
-          ( ${escapeHtml(vm.pelaporNama)} )
+          ( ${renderPdfFieldHtml(vm.pelaporNama)} )
         </div>
         <div style="font-size:8px;color:#475569;margin-top:2px;">
-          NIP: ${escapeHtml(vm.pelaporNip)}
+          NIP: ${renderPdfFieldHtml(vm.pelaporNip)}
         </div>
       </div>
     </div>
   `;
 
-  const page1Body = placeSection4OnPage2
-    ? `${page1Header}${section1Html}${section2Html}${section3Html}`
-    : `${page1Header}${section1Html}${section2Html}${section3Html}${section4Html}`;
+  const compact2Pages = totalFindingsCount <= 4 && matrixRowsCount <= 5;
+  if (compact2Pages) {
+    const putSec4OnPage1 = totalFindingsCount <= 2 && matrixRowsCount <= 3;
+    const page1Body = putSec4OnPage1
+      ? `${page1Header}${section1Html}${section2Html}${section3Html}${section4Html}`
+      : `${page1Header}${section1Html}${section2Html}${section3Html}`;
+    const page2Body = putSec4OnPage1
+      ? `${renderContinuationHeader(2)}${section5Html}${section6Html}${section7Html}${signaturesHtml}`
+      : `${renderContinuationHeader(2)}${section4Html}${section5Html}${section6Html}${section7Html}${signaturesHtml}`;
 
-  const page2Body = placeSection4OnPage2
-    ? `${page2Header}${section4Html}${section5Html}${section6Html}${signaturesHtml}`
-    : `${page2Header}${section5Html}${section6Html}${signaturesHtml}`;
+    return (
+      wrapFixedA4Page(page1Body, 1, 2, vm.needsDraftWatermark, includeBmkg) +
+      wrapFixedA4Page(page2Body, 2, 2, vm.needsDraftWatermark, includeBmkg)
+    );
+  }
+
+  const page1Body = `${page1Header}${section1Html}${section2Html}${section3Html}`;
+  const page2Body = `${renderContinuationHeader(2)}${section4Html}${section5Html}${section6Html}`;
+  const page3Body = `${renderContinuationHeader(3)}${section7Html}${signaturesHtml}`;
 
   return (
-    wrapFixedA4Page(page1Body, 1, 2, vm.needsDraftWatermark) +
-    wrapFixedA4Page(page2Body, 2, 2, vm.needsDraftWatermark)
+    wrapFixedA4Page(page1Body, 1, 3, vm.needsDraftWatermark, includeBmkg) +
+    wrapFixedA4Page(page2Body, 2, 3, vm.needsDraftWatermark, includeBmkg) +
+    wrapFixedA4Page(page3Body, 3, 3, vm.needsDraftWatermark, includeBmkg)
   );
 }

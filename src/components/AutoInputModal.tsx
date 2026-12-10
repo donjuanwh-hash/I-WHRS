@@ -43,7 +43,7 @@ import {
   ParsedResult,
 } from '../utils/smartParser';
 import { parseExcelFile } from '../utils/excelHandler';
-import { getAuthFetchHeaders } from '../firebase/config';
+import { authFetch } from '../firebase/config';
 
 interface AutoInputModalProps {
   isOpen: boolean;
@@ -510,10 +510,9 @@ export const AutoInputModal: React.FC<AutoInputModalProps> = ({
 
     setIsAiLoading(true);
     try {
-      const authHeaders = await getAuthFetchHeaders({ 'Content-Type': 'application/json' });
-      const resp = await fetch('/api/gemini/parse-integrated', {
+      const resp = await authFetch('/api/gemini/parse-integrated', {
         method: 'POST',
-        headers: authHeaders,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: inputText,
           referenceDate: new Date().toISOString().slice(0, 10),
@@ -591,10 +590,9 @@ export const AutoInputModal: React.FC<AutoInputModalProps> = ({
 
     setIsAiLoading(true);
     try {
-      const authHeaders = await getAuthFetchHeaders({ 'Content-Type': 'application/json' });
-      const resp = await fetch('/api/gemini/parse-single', {
+      const resp = await authFetch('/api/gemini/parse-single', {
         method: 'POST',
-        headers: authHeaders,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: inputText,
           referenceDate: new Date().toISOString().slice(0, 10),

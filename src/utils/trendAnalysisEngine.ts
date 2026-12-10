@@ -26,7 +26,7 @@ import {
   getStandardStrikeRecords2026,
   getStandardOccurrenceRecords2026,
 } from '../data/sampleData';
-import { getAuthFetchHeaders } from '../firebase/config';
+import { authFetch } from '../firebase/config';
 
 export const FULL_YEAR_MONTHS = [
   { index: 1, name: 'JANUARI', code: '01' },
@@ -742,10 +742,9 @@ export async function uploadAndAnalyzePdfTrend(
     reader.onload = async () => {
       try {
         const base64Data = (reader.result as string) || '';
-        const authHeaders = await getAuthFetchHeaders({ 'Content-Type': 'application/json' });
-        const response = await fetch('/api/gemini/parse-pdf-trend', {
+        const response = await authFetch('/api/gemini/parse-pdf-trend', {
           method: 'POST',
-          headers: authHeaders,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             pdfBase64: base64Data,
             filename: file.name,
@@ -927,10 +926,9 @@ export async function analyzeHistoricalTrendsWithGemini(
   };
 
   try {
-    const authHeaders = await getAuthFetchHeaders({ 'Content-Type': 'application/json' });
-    const res = await fetch('/api/gemini/analyze-historical-trends', {
+    const res = await authFetch('/api/gemini/analyze-historical-trends', {
       method: 'POST',
-      headers: authHeaders,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
 

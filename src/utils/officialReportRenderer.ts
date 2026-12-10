@@ -16,6 +16,7 @@ import {
   buildWorPdfViewModelFromOfficialDoc,
   renderWorOfficial2PageHtml,
 } from './worObservationEngine';
+import { getWildlifeLogoUrl, waitForIframeImagesAndPrint } from './wildlifeLogo';
 
 function escapeHtml(raw: string): string {
   return String(raw)
@@ -207,8 +208,8 @@ function renderHeaderHtml(
             <div style="font-size:8.3px;font-weight:800;color:#b45309;margin-top:1px;">WILDLIFE HAZARD MANAGEMENT UNIT (WHU)</div>
             <div style="font-size:7.2px;color:#475569;margin-top:1px;">${escapeHtml(getOperationalStandardLine(doc.reportType))}</div>
           </td>
-          <td style="width:62px;vertical-align:middle;text-align:right;padding-bottom:5px;">
-            <img src="${escapeHtml(logoUrl)}" alt="Logo WHMS CGK" style="width:46px;height:46px;object-fit:contain;border-radius:9999px;border:1.5px solid #cbd5e1;" />
+          <td style="width:66px;vertical-align:middle;text-align:right;padding-bottom:5px;">
+            <img src="${escapeHtml(logoUrl)}" alt="Logo WHMS Wildlife Hazard CGK" style="width:52px;height:52px;object-fit:contain;border-radius:6px;background:#ffffff;border:1px solid #cbd5e1;padding:2px;" />
           </td>
         </tr>
       </table>
@@ -278,14 +279,16 @@ function wrapA4Page(
 
 function renderWorHtml(
   doc: OfficialReportDocument,
-  _validation: OfficialReportValidationResult,
+  validation: OfficialReportValidationResult,
   printDateWib: string,
   logoUrl: string,
-  _masterSpecies: MasterBurungBab2Item[]
+  masterSpecies: MasterBurungBab2Item[]
 ): string {
   const vm = buildWorPdfViewModelFromOfficialDoc(doc, {
     printDateWib,
     statusOverride: doc.status,
+    masterSpecies,
+    needsDraftWatermark: validation.needsDraftWatermark,
   });
   return renderWorOfficial2PageHtml(vm, logoUrl);
 }
@@ -596,8 +599,7 @@ export function renderOfficialReportA4Html(
   const validation =
     options?.validation || validateOfficialReport(doc, undefined, masterSpecies);
   const printDateWib = options?.printDateWib || getCurrentWibDateAndTime().fullWibLabel;
-  const logoUrl =
-    options?.logoUrl || '/assets/aistudio/Logo_WHMS_dengan_Siluet_Satwa_liar-dikompresi_98931e87.jpg';
+  const logoUrl = options?.logoUrl || getWildlifeLogoUrl();
 
   if (doc.reportType === 'WOR') {
     return renderWorHtml(doc, validation, printDateWib, logoUrl, masterSpecies);
@@ -632,9 +634,8 @@ export function printOfficialReportToPdf(
     return;
   }
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const pagesHtml = renderOfficialReportA4Html(doc, {
-    logoUrl: `${origin}/assets/aistudio/Logo_WHMS_dengan_Siluet_Satwa_liar-dikompresi_98931e87.jpg`,
+    logoUrl: getWildlifeLogoUrl(),
     masterSpecies,
   });
 
@@ -661,8 +662,9 @@ export function printOfficialReportToPdf(
             border: none !important;
             margin: 0 auto !important;
             width: 198mm !important;
-            min-height: 280mm !important;
-            max-height: 284mm !important;
+            min-height: 279mm !important;
+            height: auto !important;
+            overflow: visible !important;
           }
           .whu-a4-page:last-child {
             page-break-after: auto !important;
@@ -680,13 +682,5 @@ export function printOfficialReportToPdf(
   iframeDoc.write(html);
   iframeDoc.close();
 
-  setTimeout(() => {
-    try {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-    } catch (e) {
-      console.warn('Iframe print error:', e);
-      window.print();
-    }
-  }, 350);
+  waitForIframeImagesAndPrint(iframe, () => window.print(), 250);
 }

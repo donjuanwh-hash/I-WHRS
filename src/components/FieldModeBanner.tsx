@@ -12,13 +12,14 @@ import {
   Share2,
 } from 'lucide-react';
 import { getPublicAccessUrl } from './DeviceAccessModal';
-import { UserRole } from '../types';
+import { DinasAktifSummary, UserRole } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface FieldModeBannerProps {
   isAdmin: boolean;
   userRole?: UserRole;
   userPleton?: string;
+  dinasAktif?: DinasAktifSummary | null;
   onOpenDeviceAccess: () => void;
   onSignInGoogle?: () => void;
   onDismiss: () => void;
@@ -28,6 +29,7 @@ export const FieldModeBanner: React.FC<FieldModeBannerProps> = ({
   isAdmin,
   userRole,
   userPleton,
+  dinasAktif,
   onOpenDeviceAccess,
   onDismiss,
 }) => {
@@ -182,16 +184,34 @@ export const FieldModeBanner: React.FC<FieldModeBannerProps> = ({
                 <Radio className="w-2.5 h-2.5 text-[#0E6B6E] animate-pulse" />
                 {isAdmin
                   ? 'Mode Administrator Aktif'
+                  : userRole === 'department_head'
+                  ? 'Sesi Department Head (Verifikator)'
                   : userRole === 'supervisor'
                   ? `Sesi Supervisor (${userPleton || 'Pleton'})`
                   : `Sesi Operasional Terverifikasi${userPleton ? ` · ${userPleton}` : ''}`}
               </span>
               <span className="text-[10px] text-[#0E6B6E] dark:text-[#79CDD0] font-semibold hidden lg:inline">
-                Akses Multi-Device Real-time
+                {dinasAktif
+                  ? `Dinas Aktif: ${dinasAktif.shiftAktif} (${dinasAktif.tanggalDinas}) · Pleton: ${
+                      dinasAktif.pletonBertugas || 'Belum diisi'
+                    }`
+                  : 'Akses Multi-Device Real-time'}
               </span>
             </div>
             <p className="text-[11px] text-[#263238] dark:text-slate-300 leading-tight">
-              {isAdmin ? (
+              {dinasAktif ? (
+                <>
+                  <span>Status dinas Anda: </span>
+                  <span className="font-semibold text-[#0E6B6E] dark:text-[#79CDD0]">
+                    {dinasAktif.currentUserDuty.labelStatus}
+                  </span>
+                  {dinasAktif.lintasTengahMalam && (
+                    <span className="ml-1.5 text-[10px] text-[#9A5B00] font-semibold">
+                      (Shift lintas tengah malam — mengacu tanggal awal dinas {dinasAktif.tanggalDinas})
+                    </span>
+                  )}
+                </>
+              ) : isAdmin ? (
                 <>
                   Anda masuk sebagai Administrator. Bagikan Kode QR kepada personel patroli untuk masuk menggunakan NIK &amp; kata sandi resmi Unit WHU di smartphone.
                 </>

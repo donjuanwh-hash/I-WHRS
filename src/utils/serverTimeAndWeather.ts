@@ -1,5 +1,9 @@
-import { getAuthFetchHeaders } from '../firebase/config';
-import { PatrolTimingState, WeatherSnapshot } from '../types/officialReports';
+import { authFetch } from '../firebase/config';
+import {
+  OfficialReportDocument,
+  PatrolTimingState,
+  WeatherSnapshot,
+} from '../types/officialReports';
 
 export interface ServerTimeSnapshot {
   serverEpochMs: number;
@@ -26,9 +30,8 @@ export function hasSyncedServerClock(): boolean {
 }
 
 export async function syncServerWibTime(): Promise<ServerTimeSnapshot> {
-  const headers = await getAuthFetchHeaders();
   const t0 = Date.now();
-  const resp = await fetch('/api/time', { headers });
+  const resp = await authFetch('/api/time', { method: 'GET' });
   const t1 = Date.now();
   if (!resp.ok) {
     throw new Error('Gagal menyinkronkan waktu server WIB');
@@ -44,13 +47,12 @@ export async function fetchOfficialWeatherSnapshot(params?: {
   targetIso?: string;
   expiryMinutes?: number;
 }): Promise<WeatherSnapshot> {
-  const headers = await getAuthFetchHeaders();
   const qs = new URLSearchParams();
   if (params?.targetIso) qs.set('targetIso', params.targetIso);
   if (params?.expiryMinutes) qs.set('expiryMinutes', String(params.expiryMinutes));
   const url = `/api/weather/snapshot${qs.toString() ? `?${qs.toString()}` : ''}`;
 
-  const resp = await fetch(url, { headers });
+  const resp = await authFetch(url, { method: 'GET' });
   if (!resp.ok) {
     return {
       available: false,
@@ -87,13 +89,14 @@ export async function fetchOfficialWeatherSnapshot(params?: {
     isStale: Boolean(json.isStale),
     reason: json.reason || undefined,
     rawMetar: json.rawMetar || null,
-    capturedAtIso: getServerAdjustedNow().toISOString(),
+    capturedAtIso: json.capturedAtIso || getServerAdjustedNow().toISOString(),
   };
 }
 
 export interface ServerPatrolActionResult {
   ok: boolean;
   patrolTiming: PatrolTimingState;
+  report?: OfficialReportDocument;
   shiftDinas?: 'Dinas Pagi' | 'Dinas Malam';
   tanggalPatroli?: string;
   waktuPatroliMulai?: string;
@@ -106,12 +109,10 @@ export async function callServerPatrolAction(payload: {
   reportId: string;
   shiftDinas?: '' | 'Dinas Pagi' | 'Dinas Malam';
   tanggalPatroli?: string;
-  currentTiming?: PatrolTimingState;
 }): Promise<ServerPatrolActionResult> {
-  const headers = await getAuthFetchHeaders({ 'Content-Type': 'application/json' });
-  const resp = await fetch('/api/patrol/action', {
+  const resp = await authFetch('/api/patrol/action', {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   const data = await resp.json().catch(() => ({}));
@@ -119,4 +120,31 @@ export async function callServerPatrolAction(payload: {
     throw new Error(data?.error || 'Gagal memperbarui status waktu patroli di server.');
   }
   return data as ServerPatrolActionResult;
+}
+
+export async function correctPatrolTimeOnServer(params: {
+  reportId: string;
+  tanggalPatroli?: string;
+  waktuPatroliMulai: string;
+  waktuPatroliSelesai: string;
+  reason: string;
+}): Promise<OfficialReportDocument> {
+  const resp = await authFetch(
+    `/api/reports/${encodeURIComponent(params.reportId)}/correct-patrol-time`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tanggalPatroli: params.tanggalPatroli,
+        waktuPatroliMulai: params.waktuPatroliMulai,
+        waktuPatroliSelesai: params.waktuPatroliSelesai,
+        reason: params.reason,
+      }),
+    }
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.report) {
+    throw new Error(data?.error || 'Gagal menerapkan koreksi waktu patroli di server.');
+  }
+  return data.report as OfficialReportDocument;
 }

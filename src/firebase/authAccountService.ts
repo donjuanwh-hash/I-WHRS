@@ -1,29 +1,40 @@
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
-import {
-  createUserWithEmailAndPassword,
-  signOut as firebaseSignOut,
-} from 'firebase/auth';
 import * as XLSX from 'xlsx';
-import { db, auth, getSecondaryProvisioningAuth, getAuthFetchHeaders } from './config';
-import { sanitizeForFirestore } from './firestoreService';
+import { signOut as firebaseSignOut } from 'firebase/auth';
+import { auth, authFetch } from './config';
 import {
   ADMIN_EMAIL,
-  AccountStatusType,
+  AuthPolicySettings,
   DEFAULT_PLETON_LIST,
+  DinasAktifSummary,
+  JadwalDinasEntry,
+  JenisPenugasanType,
+  PenugasanHarianEntry,
   PetugasWildlife,
+  PletonDefinition,
+  RosterConfig,
+  RosterModeType,
+  ShiftDinasType,
+  TipePenugasanHarian,
   UserAccountProfile,
   UserRole,
+  isUnactivatedAccountStatus,
 } from '../types';
 
-export const AUTH_IDLE_TIMEOUT_MS = 8 * 60 * 60 * 1000; // 8 jam tidak aktif
-export const INITIAL_PASSWORD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 hari batas ganti sandi awal
+export const DEFAULT_AUTH_POLICY: AuthPolicySettings = {
+  min_password_length: 10,
+  activation_window_days: 3,
+  max_failed_attempts: 5,
+  unactivated_max_failed_attempts: 3,
+  lockout_minutes: 15,
+  ip_rate_window_minutes: 15,
+  ip_max_attempts: 20,
+  ip_unactivated_max_attempts: 6,
+  idle_timeout_minutes: 480,
+  absolute_timeout_hours: 12,
+};
+
+export const AUTH_IDLE_TIMEOUT_MS = 8 * 60 * 60 * 1000;
+export const INITIAL_PASSWORD_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 export const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 export const LOCKOUT_DURATION_MINUTES = 15;
 
@@ -46,26 +57,29 @@ export function maskNik(nik?: string | null): string {
   return `••••${clean.slice(-4)}`;
 }
 
-export function isInitialPasswordExpired(profile?: UserAccountProfile | null): boolean {
+export function isInitialPasswordExpired(
+  profile?: UserAccountProfile | null,
+  policy: AuthPolicySettings = DEFAULT_AUTH_POLICY
+): boolean {
   if (!profile) return false;
-  if (!profile.mustChangePassword && profile.accountStatus !== 'belum_diaktifkan') {
+  if (typeof profile.activationExpired === 'boolean') {
+    return profile.activationExpired;
+  }
+  const status = profile.accountStatus || profile.status;
+  if (!profile.mustChangePassword && !isUnactivatedAccountStatus(status)) {
     return false;
+  }
+  if (profile.batas_aktivasi_at) {
+    const deadlineMs = Date.parse(profile.batas_aktivasi_at);
+    if (!Number.isNaN(deadlineMs)) {
+      return Date.now() > deadlineMs;
+    }
   }
   const refTime = profile.initialPasswordSetAt || profile.createdAt;
   if (!refTime) return false;
   const parsed = Date.parse(refTime);
   if (Number.isNaN(parsed)) return false;
-  return Date.now() - parsed > INITIAL_PASSWORD_MAX_AGE_MS;
-}
-
-export function isInitialPasswordOver7Days(
-  mustChangePassword?: boolean,
-  initialPasswordSetAt?: string
-): boolean {
-  if (!mustChangePassword || !initialPasswordSetAt) return false;
-  const parsed = Date.parse(initialPasswordSetAt);
-  if (Number.isNaN(parsed)) return false;
-  return Date.now() - parsed > INITIAL_PASSWORD_MAX_AGE_MS;
+  return Date.now() - parsed > policy.activation_window_days * 24 * 60 * 60 * 1000;
 }
 
 export interface PasswordValidationResult {
@@ -75,34 +89,45 @@ export interface PasswordValidationResult {
   strengthLabel: 'Sangat Lemah' | 'Lemah' | 'Cukup' | 'Kuat' | 'Sangat Kuat';
 }
 
+export interface PasswordValidationOptions {
+  nik?: string | null;
+  username?: string | null;
+  nama?: string | null;
+  minLength?: number;
+}
+
 const COMMON_WEAK_PASSWORDS = new Set([
   'password',
   'password1',
   'password123',
+  'password1234',
   '12345678',
   '123456789',
   '1234567890',
   '87654321',
   '0987654321',
   'qwerty123',
+  'qwerty1234',
   'qwertyui',
   'qwertyuiop',
   'abcdefgh',
+  'abcdefghij',
   'admin123',
+  'admin12345',
   'angkasapura',
   'soekarnohatta',
   'whucgk123',
+  'whucgk2026',
   'wildlife123',
   'indonesia',
+  'cgkairport',
 ]);
 
 function hasSimpleSequenceOrRepeat(pwd: string): boolean {
   const lower = pwd.toLowerCase();
-  // Repeated identical char across entire password or >= 5 identical chars in a row
   if (/^(.)\1+$/.test(lower) || /(.)\1{4,}/.test(lower)) {
     return true;
   }
-  // Ascending or descending run of >= 5 characters (digits or letters)
   for (let i = 0; i <= lower.length - 5; i++) {
     let asc = true;
     let desc = true;
@@ -114,20 +139,29 @@ function hasSimpleSequenceOrRepeat(pwd: string): boolean {
     }
     if (asc || desc) return true;
   }
-  // Keyboard walks
   const keyboardWalks = ['qwerty', 'asdfgh', 'zxcvbn', 'poiuyt', 'lkjhgf'];
   if (keyboardWalks.some((w) => lower.includes(w))) return true;
   return false;
 }
 
-export function validateStrongPassword(password: string, nik?: string): PasswordValidationResult {
+export function validateStrongPassword(
+  password: string,
+  nikOrOptions?: string | PasswordValidationOptions
+): PasswordValidationResult {
+  const opts: PasswordValidationOptions =
+    !nikOrOptions || typeof nikOrOptions === 'string'
+      ? { nik: typeof nikOrOptions === 'string' ? nikOrOptions : undefined }
+      : nikOrOptions;
+
+  const minLength = Math.max(10, Number(opts.minLength || DEFAULT_AUTH_POLICY.min_password_length));
   const errors: string[] = [];
   const pwd = password || '';
-  const cleanNik = normalizeNik(nik).toLowerCase();
+  const cleanNik = normalizeNik(opts.nik).toLowerCase();
+  const cleanUsername = String(opts.username || '').trim().toLowerCase();
   const lower = pwd.toLowerCase();
 
-  if (pwd.length < 8) {
-    errors.push('Minimal 8 karakter.');
+  if (pwd.length < minLength) {
+    errors.push(`Minimal ${minLength} karakter.`);
   }
   if (cleanNik && cleanNik.length >= 4) {
     if (lower === cleanNik || lower.includes(cleanNik)) {
@@ -135,6 +169,25 @@ export function validateStrongPassword(password: string, nik?: string): Password
     }
     if (cleanNik.length >= 6 && lower.includes(cleanNik.slice(-6))) {
       errors.push('Kata sandi tidak boleh mengandung 6 digit terakhir NIK Anda.');
+    }
+  }
+  if (cleanUsername && cleanUsername.length >= 4 && lower.includes(cleanUsername)) {
+    errors.push('Kata sandi tidak boleh mengandung username akun Anda.');
+  }
+  if (opts.nama) {
+    const cleanNama = opts.nama.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    const lowerAlphaNum = lower.replace(/[^a-z0-9]/g, '');
+    if (cleanNama.length >= 4 && lowerAlphaNum.includes(cleanNama)) {
+      errors.push('Kata sandi tidak boleh mengandung nama lengkap Anda.');
+    }
+    const tokens = opts.nama
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .map((t) => t.replace(/[^a-z0-9]/g, ''))
+      .filter((t) => t.length >= 4);
+    if (tokens.some((tok) => lowerAlphaNum.includes(tok))) {
+      errors.push('Kata sandi tidak boleh mengandung bagian nama Anda.');
     }
   }
   if (COMMON_WEAK_PASSWORDS.has(lower)) {
@@ -145,8 +198,8 @@ export function validateStrongPassword(password: string, nik?: string): Password
   }
 
   let score = 0;
-  if (pwd.length >= 8) score++;
-  if (pwd.length >= 12) score++;
+  if (pwd.length >= minLength) score++;
+  if (pwd.length >= minLength + 2) score++;
   if (/[a-z]/.test(pwd) && /[A-Z]/.test(pwd)) score++;
   if (/\d/.test(pwd) && /[^a-zA-Z0-9]/.test(pwd)) score++;
   if (errors.length > 0) {
@@ -169,344 +222,345 @@ export function validateStrongPassword(password: string, nik?: string): Password
   };
 }
 
-export function generateOneTimeTempPassword(excludeNik?: string): string {
-  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-  const lower = 'abcdefghijkmnopqrstuvwxyz';
-  const digits = '23456789';
-  const symbols = '!@#$%&*';
-  const all = upper + lower + digits + symbols;
-  const cleanNik = normalizeNik(excludeNik).toLowerCase();
-
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const buf = new Uint32Array(12);
-    crypto.getRandomValues(buf);
-    const chars = [
-      upper[buf[0] % upper.length],
-      lower[buf[1] % lower.length],
-      digits[buf[2] % digits.length],
-      symbols[buf[3] % symbols.length],
-    ];
-    for (let i = 4; i < 10; i++) {
-      chars.push(all[buf[i] % all.length]);
-    }
-    // Fisher-Yates shuffle
-    for (let i = chars.length - 1; i > 0; i--) {
-      const j = buf[i % buf.length] % (i + 1);
-      [chars[i], chars[j]] = [chars[j], chars[i]];
-    }
-    const candidate = chars.join('');
-    if (!cleanNik || !candidate.toLowerCase().includes(cleanNik)) {
-      return candidate;
-    }
-  }
-  return `Whu#${Math.random().toString(36).slice(2, 8).toUpperCase()}9`;
+export interface ServerSessionMeResponse {
+  ok: boolean;
+  authenticated: boolean;
+  user: UserAccountProfile | null;
+  policy?: AuthPolicySettings;
+  code?: string;
 }
 
-export async function fetchUserProfile(uid: string): Promise<UserAccountProfile | null> {
-  const snap = await getDoc(doc(db, 'users', uid));
-  if (!snap.exists()) return null;
-  return snap.data() as UserAccountProfile;
-}
-
-export async function fetchAllUserProfilesForAdmin(): Promise<UserAccountProfile[]> {
-  const snap = await getDocs(collection(db, 'users'));
-  return snap.docs.map((d) => d.data() as UserAccountProfile);
-}
-
-export async function ensureOwnerBootstrapProfile(
-  uid: string,
-  email: string,
-  displayName?: string | null
-): Promise<UserAccountProfile> {
-  const existing = await fetchUserProfile(uid);
-  const nowIso = new Date().toISOString();
-  if (existing) {
-    const updated: UserAccountProfile = {
-      ...existing,
-      role: 'admin',
-      accountStatus: 'aktif',
-      mustChangePassword: false,
-      lastLoginAt: nowIso,
-      updatedAt: nowIso,
-    };
-    await setDoc(doc(db, 'users', uid), sanitizeForFirestore(updated), { merge: true });
-    return updated;
-  }
-
-  const profile: UserAccountProfile = {
-    uid,
-    officerId: `owner-${uid.slice(0, 12)}`,
-    nik: 'ADMINUTAMA',
-    nama: displayName || 'Administrator Utama WHU',
-    pleton: 'Office Hour',
-    jabatan: 'Airport Wildlife Hazard Administrator',
-    role: 'admin',
-    accountStatus: 'aktif',
-    mustChangePassword: false,
-    lastLoginAt: nowIso,
-    email,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-  await setDoc(doc(db, 'users', uid), sanitizeForFirestore(profile));
-  return profile;
-}
-
-export async function syncStaffDirectoryEntry(officer: PetugasWildlife): Promise<void> {
-  if (!officer.id) return;
-  const active = officer.isActive !== false && officer.accountStatus !== 'nonaktif';
-  await setDoc(
-    doc(db, 'staff_directory', officer.id),
-    sanitizeForFirestore({
-      id: officer.id,
-      nama: officer.nama,
-      pleton: officer.pleton,
-      jabatan: officer.jabatan || '',
-      isActive: active,
-    }),
-    { merge: true }
-  );
-}
-
-export interface ProvisionResult {
-  success: boolean;
-  uid?: string;
-  officer: PetugasWildlife;
-  temporaryPassword?: string;
-  warning?: string;
-  error?: string;
-}
-
-/**
- * Provision Firebase Auth account + /users/{uid} + /officers/{id} + /staff_directory/{id}
- * using a secondary Firebase App instance so the Administrator stays logged in.
- * Initial password equals normalized NIK (or provided custom temporary password).
- */
-export async function provisionOfficerAccount(
-  officerInput: PetugasWildlife,
-  options: { customInitialPassword?: string } = {}
-): Promise<ProvisionResult> {
-  const cleanNik = normalizeNik(officerInput.nik || officerInput.nip);
-  if (!cleanNik || cleanNik.length < 4) {
-    return {
-      success: false,
-      officer: officerInput,
-      error: 'NIK karyawan wajib diisi (minimal 4 karakter huruf/angka).',
-    };
-  }
-
-  const nowIso = new Date().toISOString();
-  const role: UserRole = officerInput.role || 'petugas';
-  const email = nikToInternalEmail(cleanNik);
-  const initialPassword = options.customInitialPassword || cleanNik;
-  const officerId =
-    officerInput.id || `off-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-
-  let uid = officerInput.uid;
-  let warning: string | undefined;
-
-  if (!uid) {
-    const secondaryAuth = getSecondaryProvisioningAuth();
-    try {
-      const cred = await createUserWithEmailAndPassword(secondaryAuth, email, initialPassword);
-      uid = cred.user.uid;
-      await firebaseSignOut(secondaryAuth).catch(() => {});
-    } catch (err: any) {
-      await firebaseSignOut(secondaryAuth).catch(() => {});
-      const code = err?.code || '';
-      if (code === 'auth/operation-not-allowed') {
-        return {
-          success: false,
-          officer: officerInput,
-          error:
-            'Login Email/Password belum diaktifkan di Firebase Console (Authentication -> Sign-in method -> Email/Password). Aktifkan terlebih dahulu agar akun NIK dapat dibuat.',
-        };
-      }
-      if (code === 'auth/email-already-in-use') {
-        return {
-          success: false,
-          officer: officerInput,
-          error: `Akun dengan NIK ${cleanNik} sudah pernah dibuat di Firebase Authentication. Untuk membuat kata sandi sementara baru pada proyek Starter Tier, hapus pengguna "${email}" terlebih dahulu di Firebase Console (Authentication -> Users) lalu simpan atau reset ulang.`,
-        };
-      }
+export async function fetchCurrentSessionMe(): Promise<ServerSessionMeResponse> {
+  try {
+    const resp = await authFetch('/api/auth/me', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.authenticated) {
       return {
-        success: false,
-        officer: officerInput,
-        error: err?.message || 'Gagal membuat akun login Firebase.',
+        ok: false,
+        authenticated: false,
+        user: null,
+        policy: data?.policy || DEFAULT_AUTH_POLICY,
+        code: data?.code,
       };
     }
-  }
-
-  const nextStatus: AccountStatusType =
-    officerInput.accountStatus || 'belum_diaktifkan';
-  const mustChange =
-    officerInput.mustChangePassword !== undefined
-      ? officerInput.mustChangePassword
-      : nextStatus === 'belum_diaktifkan';
-
-  const finalOfficer: PetugasWildlife = {
-    ...officerInput,
-    id: officerId,
-    nik: cleanNik,
-    role,
-    uid,
-    accountStatus: nextStatus,
-    mustChangePassword: mustChange,
-    initialPasswordSetAt: officerInput.initialPasswordSetAt || nowIso,
-    isActive: nextStatus !== 'nonaktif',
-  };
-
-  const userDoc: UserAccountProfile = {
-    uid,
-    officerId,
-    nik: cleanNik,
-    nama: finalOfficer.nama,
-    pleton: finalOfficer.pleton,
-    jabatan: finalOfficer.jabatan || '',
-    role,
-    accountStatus: nextStatus,
-    mustChangePassword: mustChange,
-    initialPasswordSetAt: finalOfficer.initialPasswordSetAt,
-    lastLoginAt: finalOfficer.lastLoginAt,
-    lockedUntil: finalOfficer.lockedUntil || null,
-    email,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-
-  await Promise.all([
-    setDoc(doc(db, 'users', uid), sanitizeForFirestore(userDoc), { merge: true }),
-    setDoc(doc(db, 'officers', officerId), sanitizeForFirestore(finalOfficer), { merge: true }),
-    syncStaffDirectoryEntry(finalOfficer),
-  ]);
-
-  return {
-    success: true,
-    uid,
-    officer: finalOfficer,
-    temporaryPassword: options.customInitialPassword,
-    warning,
-  };
-}
-
-export async function updateOfficerAccountMetadata(
-  officer: PetugasWildlife,
-  updates: Partial<UserAccountProfile>
-): Promise<PetugasWildlife> {
-  const nowIso = new Date().toISOString();
-  const cleanNik = normalizeNik(officer.nik || officer.nip);
-  const nextOfficer: PetugasWildlife = {
-    ...officer,
-    nik: cleanNik || officer.nik,
-    role: updates.role || officer.role || 'petugas',
-    accountStatus: updates.accountStatus || officer.accountStatus || 'aktif',
-    mustChangePassword:
-      updates.mustChangePassword !== undefined
-        ? updates.mustChangePassword
-        : officer.mustChangePassword,
-    initialPasswordSetAt:
-      updates.initialPasswordSetAt !== undefined
-        ? updates.initialPasswordSetAt
-        : officer.initialPasswordSetAt,
-    lockedUntil: updates.lockedUntil !== undefined ? updates.lockedUntil : officer.lockedUntil,
-    isActive: (updates.accountStatus || officer.accountStatus) !== 'nonaktif',
-  };
-
-  const tasks: Promise<any>[] = [
-    setDoc(doc(db, 'officers', nextOfficer.id), sanitizeForFirestore(nextOfficer), { merge: true }),
-    syncStaffDirectoryEntry(nextOfficer),
-  ];
-
-  if (nextOfficer.uid) {
-    tasks.push(
-      setDoc(
-        doc(db, 'users', nextOfficer.uid),
-        sanitizeForFirestore({
-          uid: nextOfficer.uid,
-          officerId: nextOfficer.id,
-          nik: cleanNik,
-          nama: nextOfficer.nama,
-          pleton: nextOfficer.pleton,
-          jabatan: nextOfficer.jabatan || '',
-          role: nextOfficer.role,
-          accountStatus: nextOfficer.accountStatus,
-          mustChangePassword: Boolean(nextOfficer.mustChangePassword),
-          initialPasswordSetAt: nextOfficer.initialPasswordSetAt || nowIso,
-          lockedUntil: nextOfficer.lockedUntil ?? null,
-          email: nikToInternalEmail(cleanNik),
-          updatedAt: nowIso,
-          ...updates,
-        }),
-        { merge: true }
-      )
-    );
-  }
-
-  await Promise.all(tasks);
-  return nextOfficer;
-}
-
-export async function unlockOfficerAccount(officer: PetugasWildlife): Promise<PetugasWildlife> {
-  const cleanNik = normalizeNik(officer.nik || officer.nip);
-  try {
-    const headers = await getAuthFetchHeaders({ 'Content-Type': 'application/json' });
-    await fetch('/api/auth/unlock', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ nik: cleanNik }),
-    });
-  } catch (err) {
-    console.warn('Server unlock notice:', err);
-  }
-
-  const targetStatus: AccountStatusType = officer.mustChangePassword ? 'belum_diaktifkan' : 'aktif';
-  return updateOfficerAccountMetadata(officer, {
-    accountStatus: targetStatus,
-    failedLoginAttempts: 0,
-    lockedUntil: null,
-    initialPasswordSetAt: officer.mustChangePassword ? new Date().toISOString() : officer.initialPasswordSetAt,
-  });
-}
-
-export async function activateSelfAccountAfterPasswordChange(
-  uid: string
-): Promise<UserAccountProfile | null> {
-  const nowIso = new Date().toISOString();
-  const userRef = doc(db, 'users', uid);
-  await updateDoc(userRef, {
-    accountStatus: 'aktif',
-    mustChangePassword: false,
-    passwordChangedAt: nowIso,
-    lastLoginAt: nowIso,
-    failedLoginAttempts: 0,
-    lockedUntil: null,
-    updatedAt: nowIso,
-  });
-  const snap = await getDoc(userRef);
-  return snap.exists() ? (snap.data() as UserAccountProfile) : null;
-}
-
-export async function lockExpiredSelfAccount(uid: string): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      accountStatus: 'terkunci',
-      lockedUntil: null,
-      updatedAt: new Date().toISOString(),
-    });
+    return {
+      ok: true,
+      authenticated: true,
+      user: data.user as UserAccountProfile,
+      policy: data.policy || DEFAULT_AUTH_POLICY,
+    };
   } catch {
-    // Non-blocking if already locked
+    return {
+      ok: false,
+      authenticated: false,
+      user: null,
+      policy: DEFAULT_AUTH_POLICY,
+    };
   }
 }
 
-export async function recordSelfLoginTimestamp(uid: string): Promise<void> {
+export interface LoginServerResponse {
+  ok: boolean;
+  user?: UserAccountProfile;
+  policy?: AuthPolicySettings;
+  error?: string;
+  code?: string;
+  lockedUntil?: string | null;
+  remainingMinutes?: number;
+  activationExpired?: boolean;
+  status?: string;
+}
+
+export async function loginWithNikAndPassword(
+  nik: string,
+  password: string
+): Promise<LoginServerResponse> {
+  const resp = await authFetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nik, password }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    return {
+      ok: false,
+      error: data?.error || 'NIK atau kata sandi salah.',
+      code: data?.code,
+      lockedUntil: data?.lockedUntil || null,
+      remainingMinutes: data?.remainingMinutes,
+      activationExpired: Boolean(data?.activationExpired),
+      status: data?.status,
+    };
+  }
+  return {
+    ok: true,
+    user: data.user as UserAccountProfile,
+    policy: data.policy || DEFAULT_AUTH_POLICY,
+  };
+}
+
+export async function loginWithGoogleOwnerToken(idToken: string): Promise<LoginServerResponse> {
+  const resp = await authFetch('/api/auth/google-owner', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ idToken }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    return {
+      ok: false,
+      error: data?.error || 'Gagal memverifikasi sesi Administrator Utama.',
+      code: data?.code,
+    };
+  }
+  return {
+    ok: true,
+    user: data.user as UserAccountProfile,
+    policy: data.policy || DEFAULT_AUTH_POLICY,
+  };
+}
+
+export async function changePasswordOnServer(
+  currentPassword: string,
+  newPassword: string
+): Promise<{
+  ok: boolean;
+  user?: UserAccountProfile;
+  policy?: AuthPolicySettings;
+  error?: string;
+  details?: string[];
+  message?: string;
+}> {
+  const resp = await authFetch('/api/auth/change-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    return {
+      ok: false,
+      error: data?.error || 'Gagal mengganti kata sandi.',
+      details: Array.isArray(data?.details) ? data.details : undefined,
+    };
+  }
+  return {
+    ok: true,
+    user: data.user as UserAccountProfile,
+    policy: data.policy,
+    message: data.message,
+  };
+}
+
+export async function logoutFromServer(): Promise<void> {
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      lastLoginAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+    await authFetch('/api/auth/logout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
     });
   } catch {
     // Non-blocking
   }
+  try {
+    await firebaseSignOut(auth);
+  } catch {
+    // Non-blocking
+  }
+}
+
+export async function fetchAuthPolicySettings(): Promise<AuthPolicySettings> {
+  const resp = await authFetch('/api/auth/settings', { method: 'GET' });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok || !data?.settings) {
+    throw new Error(data?.error || 'Gagal memuat pengaturan kebijakan autentikasi.');
+  }
+  return data.settings as AuthPolicySettings;
+}
+
+export async function updateAuthPolicySettings(
+  updates: Partial<AuthPolicySettings>
+): Promise<AuthPolicySettings> {
+  const resp = await authFetch('/api/auth/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(updates),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.settings) {
+    throw new Error(data?.error || 'Gagal menyimpan pengaturan kebijakan autentikasi.');
+  }
+  return data.settings as AuthPolicySettings;
+}
+
+export async function fetchServerOfficers(): Promise<PetugasWildlife[]> {
+  const resp = await authFetch('/api/officers', { method: 'GET' });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal memuat daftar personel Pleton.');
+  }
+  return (data.officers || []) as PetugasWildlife[];
+}
+
+export async function fetchServerStaffDirectory(): Promise<PetugasWildlife[]> {
+  const resp = await authFetch('/api/staff-directory', { method: 'GET' });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok) return [];
+  return (data.staff || []) as PetugasWildlife[];
+}
+
+export async function createOfficerOnServer(payload: {
+  nama: string;
+  nik?: string;
+  pleton: string;
+  jabatan?: string;
+  peran: UserRole[];
+  jenis_penugasan: JenisPenugasanType;
+  nip_laporan?: string | null;
+}): Promise<PetugasWildlife> {
+  const resp = await authFetch('/api/officers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.officer) {
+    throw new Error(data?.error || 'Gagal menambahkan personel.');
+  }
+  return data.officer as PetugasWildlife;
+}
+
+export async function updateOfficerOnServer(
+  id: string,
+  payload: Partial<{
+    nama: string;
+    nik: string | null;
+    pleton: string;
+    jabatan: string;
+    peran: UserRole[];
+    jenis_penugasan: JenisPenugasanType;
+    nip_laporan: string | null;
+    status: string;
+  }>
+): Promise<PetugasWildlife> {
+  const resp = await authFetch(`/api/officers/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.officer) {
+    throw new Error(data?.error || 'Gagal memperbarui data personel.');
+  }
+  return data.officer as PetugasWildlife;
+}
+
+export async function deactivateOfficerOnServer(id: string): Promise<PetugasWildlife> {
+  const resp = await authFetch(`/api/officers/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.officer) {
+    throw new Error(data?.error || 'Gagal menonaktifkan akun personel.');
+  }
+  return data.officer as PetugasWildlife;
+}
+
+export async function resetOfficerPasswordOnServer(
+  id: string
+): Promise<{ officer: PetugasWildlife; message: string }> {
+  const resp = await authFetch(`/api/officers/${encodeURIComponent(id)}/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.officer) {
+    throw new Error(data?.error || 'Gagal mereset kata sandi personel.');
+  }
+  return {
+    officer: data.officer as PetugasWildlife,
+    message: data.message || 'Kata sandi direset ke NIK karyawan.',
+  };
+}
+
+export async function unlockOfficerAccount(officer: PetugasWildlife): Promise<PetugasWildlife> {
+  const resp = await authFetch(`/api/officers/${encodeURIComponent(officer.id)}/unlock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.officer) {
+    throw new Error(data?.error || 'Gagal membuka kunci akun personel.');
+  }
+  return data.officer as PetugasWildlife;
+}
+
+export async function importOfficersOnServer(rows: ImportedOfficerRow[]): Promise<{
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  officers: PetugasWildlife[];
+}> {
+  const resp = await authFetch('/api/officers/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rows }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal mengimpor data personel.');
+  }
+  return {
+    createdCount: data.createdCount || 0,
+    updatedCount: data.updatedCount || 0,
+    skippedCount: data.skippedCount || 0,
+    officers: (data.officers || []) as PetugasWildlife[],
+  };
+}
+
+export async function verifyOfficialReportOnServer(payload: {
+  reportId: string;
+  reportType?: string;
+  documentNumber?: string;
+  pelaporUid?: string;
+  pelaporNip?: string;
+}): Promise<{
+  ok: boolean;
+  verifikator: {
+    uid: string;
+    nama: string;
+    nip: string;
+    jabatan: string;
+    verifiedAtIso: string;
+    verifiedAtWib: string;
+  };
+  verifiedAtWib: string;
+  verifiedAtIso: string;
+  report?: import('../types').OfficialReportDocument;
+  error?: string;
+}> {
+  const resp = await authFetch('/api/reports/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Verifikasi laporan ditolak oleh server.');
+  }
+  return {
+    ...data,
+    verifiedAtIso: data?.verifikator?.verifiedAtIso || data?.verifiedAtIso || '',
+    verifiedAtWib: data?.verifikator?.verifiedAtWib || data?.verifiedAtWib || '',
+  };
 }
 
 export function isOwnerEmail(email?: string | null): boolean {
@@ -518,21 +572,40 @@ export interface ImportedOfficerRow {
   nama: string;
   pleton: string;
   role: UserRole;
+  peran?: UserRole[];
+  jenis_penugasan?: JenisPenugasanType;
   jabatan?: string;
 }
 
-function normalizeImportedRole(raw: unknown): UserRole {
+function normalizeImportedRoles(raw: unknown): UserRole[] {
+  const tokens = String(raw || '')
+    .split(/[,;|/]+/)
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  const roles = new Set<UserRole>();
+  for (const s of tokens) {
+    if (s === 'admin' || s === 'administrator') roles.add('admin');
+    else if (s.includes('department') || s.includes('dept')) roles.add('department_head');
+    else if (s.includes('supervisor') || s.includes('komandan') || s.includes('commander'))
+      roles.add('supervisor');
+    else if (s.includes('petugas') || s.includes('operator') || s.includes('officer'))
+      roles.add('petugas');
+  }
+  if (roles.size === 0) roles.add('petugas');
+  return Array.from(roles);
+}
+
+function normalizeImportedJenisPenugasan(raw: unknown): JenisPenugasanType {
   const s = String(raw || '').trim().toLowerCase();
-  if (s === 'admin' || s === 'administrator') return 'admin';
-  if (s.includes('supervisor') || s.includes('komandan') || s.includes('commander')) return 'supervisor';
-  return 'petugas';
+  if (s.includes('dinamis')) return 'Dinamis';
+  return 'Tetap';
 }
 
 function normalizeImportedPleton(raw: unknown): string {
   const s = String(raw || '').trim();
   const lower = s.toLowerCase();
   for (const p of DEFAULT_PLETON_LIST) {
-    if (p.toLowerCase() === lower || p.toLowerCase().includes(lower) && lower.length >= 4) {
+    if (p.toLowerCase() === lower || (p.toLowerCase().includes(lower) && lower.length >= 4)) {
       return p;
     }
   }
@@ -568,16 +641,20 @@ export async function parseOfficersExcelFile(file: File): Promise<ImportedOffice
     const nama = getVal(['nama', 'name', 'personel']);
     const pletonRaw = getVal(['pleton', 'regu', 'tim', 'unit']);
     const roleRaw = getVal(['peran', 'role', 'hak akses', 'level']);
+    const penugasanRaw = getVal(['penugasan', 'jenis penugasan', 'assignment']);
     const jabatan = getVal(['jabatan', 'posisi']);
 
     const cleanNik = normalizeNik(rawNik);
     if (!cleanNik || !nama) continue;
 
+    const peran = normalizeImportedRoles(roleRaw);
     parsed.push({
       nik: cleanNik,
       nama,
       pleton: normalizeImportedPleton(pletonRaw),
-      role: normalizeImportedRole(roleRaw),
+      role: peran[0],
+      peran,
+      jenis_penugasan: normalizeImportedJenisPenugasan(penugasanRaw),
       jabatan: jabatan || undefined,
     });
   }
@@ -587,18 +664,20 @@ export async function parseOfficersExcelFile(file: File): Promise<ImportedOffice
 export function downloadOfficersImportTemplate(): void {
   const ws = XLSX.utils.json_to_sheet([
     {
-      NIK: '19950101001',
+      NIK: '20240001',
       Nama: 'Contoh Petugas Lapangan',
       Pleton: 'Pleton Alpha',
       Peran: 'Petugas',
-      Jabatan: 'Wildlife Patrol Officer',
+      Jenis_Penugasan: 'Tetap',
+      Jabatan: 'WILDLIFE HAZARD OFFICER',
     },
     {
-      NIK: '19880412002',
-      Nama: 'Contoh Komandan Pleton',
-      Pleton: 'Pleton Alpha',
-      Peran: 'Supervisor',
-      Jabatan: 'Pleton Commander',
+      NIK: '20240002',
+      Nama: 'Contoh Koordinator Dinamis',
+      Pleton: 'Office Hour',
+      Peran: 'Admin, Petugas',
+      Jenis_Penugasan: 'Dinamis',
+      Jabatan: 'ADMIN & WILDLIFE HAZARD OFFICER',
     },
   ]);
   const wb = XLSX.utils.book_new();
@@ -625,6 +704,178 @@ export function clearOperationalLocalCache(): void {
       // non-blocking
     }
   }
-  // Note: active authenticated session in memory will re-populate from Firestore
-  void auth;
 }
+
+// =========================================================================
+// FASE 2: PLETON, ROSTER, JADWAL DINAS & DINAS AKTIF CLIENT WRAPPERS
+// =========================================================================
+
+export interface ComputedJadwalPreviewSlot {
+  tanggal_dinas: string;
+  shift_dinas: ShiftDinasType;
+  pleton: string | null;
+  statusJadwal: 'terjadwal' | 'pola_usulan' | 'belum_diisi';
+  entryId: string | null;
+  sumber: string | null;
+  catatan: string | null;
+}
+
+export interface JadwalDinasMonthResponse {
+  ok: boolean;
+  month: string;
+  from: string;
+  to: string;
+  config: RosterConfig;
+  entries: JadwalDinasEntry[];
+  penugasan: PenugasanHarianEntry[];
+  computedPreview: ComputedJadwalPreviewSlot[];
+}
+
+export async function fetchServerPletons(): Promise<{
+  pletons: PletonDefinition[];
+  members: PetugasWildlife[];
+}> {
+  const resp = await authFetch('/api/pletons', { method: 'GET', cache: 'no-store' });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal memuat daftar pleton.');
+  }
+  return {
+    pletons: (data.pletons || []) as PletonDefinition[],
+    members: (data.members || []) as PetugasWildlife[],
+  };
+}
+
+export async function fetchDinasAktif(): Promise<DinasAktifSummary> {
+  const resp = await authFetch('/api/dinas/aktif', { method: 'GET', cache: 'no-store' });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok || !data?.dinas) {
+    throw new Error(data?.error || 'Gagal memuat status dinas aktif dari server.');
+  }
+  return data.dinas as DinasAktifSummary;
+}
+
+export async function fetchRosterConfig(): Promise<RosterConfig> {
+  const resp = await authFetch('/api/roster/config', { method: 'GET', cache: 'no-store' });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok || !data?.config) {
+    throw new Error(data?.error || 'Gagal memuat konfigurasi roster.');
+  }
+  return data.config as RosterConfig;
+}
+
+export async function updateRosterConfigOnServer(
+  updates: Partial<{
+    mode: RosterModeType;
+    auto_resolve: boolean;
+    anchor_date: string | null;
+    pleton_order: string[];
+    jam_pagi_mulai: string;
+    jam_pagi_selesai: string;
+    jam_malam_mulai: string;
+    jam_malam_selesai: string;
+    office_hour_mulai: string;
+    office_hour_selesai: string;
+    status_verifikasi: string;
+    catatan: string;
+  }>
+): Promise<RosterConfig> {
+  const resp = await authFetch('/api/roster/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(updates),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.config) {
+    throw new Error(data?.error || 'Gagal menyimpan konfigurasi roster.');
+  }
+  return data.config as RosterConfig;
+}
+
+export async function fetchJadwalDinasMonth(month?: string): Promise<JadwalDinasMonthResponse> {
+  const qs = month ? `?month=${encodeURIComponent(month)}` : '';
+  const resp = await authFetch(`/api/jadwal-dinas${qs}`, { method: 'GET', cache: 'no-store' });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal memuat jadwal dinas bulanan.');
+  }
+  return data as JadwalDinasMonthResponse;
+}
+
+export async function saveJadwalDinasSlot(payload: {
+  tanggal_dinas: string;
+  shift_dinas: ShiftDinasType;
+  pleton: string;
+  catatan?: string | null;
+}): Promise<JadwalDinasEntry> {
+  const resp = await authFetch('/api/jadwal-dinas', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.entry) {
+    throw new Error(data?.error || 'Gagal menyimpan jadwal dinas.');
+  }
+  return data.entry as JadwalDinasEntry;
+}
+
+export async function deleteJadwalDinasSlot(id: string): Promise<void> {
+  const resp = await authFetch(`/api/jadwal-dinas/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal menghapus slot jadwal dinas.');
+  }
+}
+
+export async function generateJadwalDinasMonth(payload: {
+  month: string;
+  mode: RosterModeType;
+  anchorDate: string;
+  pletonOrder?: string[];
+  overwrite?: boolean;
+}): Promise<{ created: number; updated: number; skipped: number; totalSlots: number }> {
+  const resp = await authFetch('/api/jadwal-dinas/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.summary) {
+    throw new Error(data?.error || 'Gagal membuat jadwal bulanan dari pola usulan.');
+  }
+  return data.summary;
+}
+
+export async function savePenugasanHarian(payload: {
+  tanggal_dinas: string;
+  shift_dinas: ShiftDinasType | 'Office Hour';
+  user_id: string;
+  pleton_tugas: string;
+  tipe_penugasan: TipePenugasanHarian;
+  catatan?: string | null;
+}): Promise<PenugasanHarianEntry> {
+  const resp = await authFetch('/api/penugasan-harian', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.penugasan) {
+    throw new Error(data?.error || 'Gagal menyimpan penugasan dinamis/harian.');
+  }
+  return data.penugasan as PenugasanHarianEntry;
+}
+
+export async function deletePenugasanHarian(id: string): Promise<void> {
+  const resp = await authFetch(`/api/penugasan-harian/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal menghapus penugasan harian.');
+  }
+}
+

@@ -1,17 +1,7 @@
-import {
-  collection,
-  doc,
-  getDocs,
-  onSnapshot,
-  setDoc,
-  writeBatch,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './config';
-import { sanitizeForFirestore } from './firestoreService';
+import { authFetch } from './config';
 import {
   CustomSpeciesReviewItem,
   DEFAULT_OFFICIAL_REPORT_SETTINGS,
-  MASTER_BURUNG_BAB2_SEED,
   MasterBurungBab2Item,
   OfficialReportSettings,
   sortMasterSpeciesAlphabetical,
@@ -21,149 +11,180 @@ export const MASTER_BURUNG_BAB2_COLLECTION = 'master_burung_bab2';
 export const CUSTOM_SPECIES_REVIEWS_COLLECTION = 'custom_species_reviews';
 export const OFFICIAL_REPORT_SETTINGS_COLLECTION = 'official_report_settings';
 
-export function subscribeMasterBurungBab2(
-  onUpdate: (items: MasterBurungBab2Item[], loaded: boolean) => void
-): () => void {
-  const colRef = collection(db, MASTER_BURUNG_BAB2_COLLECTION);
-  return onSnapshot(
-    colRef,
-    (snap) => {
-      const items = snap.docs.map((d) => d.data() as MasterBurungBab2Item);
-      onUpdate(sortMasterSpeciesAlphabetical(items), true);
-    },
-    (err) => {
-      console.warn('master_burung_bab2 listener error:', err?.message || err);
-      onUpdate([], true);
-    }
-  );
-}
+type Listener<T> = (val: T) => void;
+const masterListeners = new Set<(items: MasterBurungBab2Item[], loaded: boolean) => void>();
+const reviewListeners = new Set<Listener<CustomSpeciesReviewItem[]>>();
+const settingsListeners = new Set<Listener<OfficialReportSettings>>();
 
 export async function fetchMasterBurungBab2Once(): Promise<MasterBurungBab2Item[]> {
   try {
-    const snap = await getDocs(collection(db, MASTER_BURUNG_BAB2_COLLECTION));
+    const resp = await authFetch('/api/master-burung', { method: 'GET' });
+    if (!resp.ok) return [];
+    const data = await resp.json().catch(() => ({}));
     return sortMasterSpeciesAlphabetical(
-      snap.docs.map((d) => d.data() as MasterBurungBab2Item)
+      Array.isArray(data?.items) ? (data.items as MasterBurungBab2Item[]) : []
     );
   } catch (err) {
-    console.warn('Failed to fetch master_burung_bab2:', err);
+    console.warn('Failed to fetch master_burung_bab2 from server:', err);
     return [];
   }
 }
 
+export function subscribeMasterBurungBab2(
+  onUpdate: (items: MasterBurungBab2Item[], loaded: boolean) => void
+): () => void {
+  masterListeners.add(onUpdate);
+  let active = true;
+  fetchMasterBurungBab2Once().then((items) => {
+    if (active) onUpdate(items, true);
+  });
+  return () => {
+    active = false;
+    masterListeners.delete(onUpdate);
+  };
+}
+
+function notifyMasterListeners(items: MasterBurungBab2Item[]) {
+  const sorted = sortMasterSpeciesAlphabetical(items);
+  masterListeners.forEach((cb) => cb(sorted, true));
+}
+
 /**
- * Admin-only bulk import of the exact 60 BAB 2 species into Firestore.
+ * Admin-only bulk import/sync of the exact 60 BAB 2 species via server API.
  */
-export async function importMasterBurungBab2Seed(actorName: string): Promise<number> {
-  const path = MASTER_BURUNG_BAB2_COLLECTION;
-  try {
-    const batch = writeBatch(db);
-    const nowIso = new Date().toISOString();
-    MASTER_BURUNG_BAB2_SEED.forEach((item) => {
-      const ref = doc(db, MASTER_BURUNG_BAB2_COLLECTION, item.kode);
-      batch.set(
-        ref,
-        sanitizeForFirestore({
-          ...item,
-          updatedAt: nowIso,
-          updatedBy: actorName,
-        }),
-        { merge: true }
-      );
-    });
-    await batch.commit();
-    return MASTER_BURUNG_BAB2_SEED.length;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-    return 0;
+export async function importMasterBurungBab2Seed(_actorName: string): Promise<number> {
+  const resp = await authFetch('/api/master-burung/import-seed', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal mengimpor master 60 jenis burung BAB 2.');
   }
+  const items = Array.isArray(data.items) ? (data.items as MasterBurungBab2Item[]) : [];
+  notifyMasterListeners(items);
+  return Number(data.count || items.length);
 }
 
 export async function saveMasterBurungBab2Item(
   item: MasterBurungBab2Item,
-  actorName: string
+  _actorName: string
 ): Promise<void> {
-  const path = `${MASTER_BURUNG_BAB2_COLLECTION}/${item.kode}`;
+  const resp = await authFetch(`/api/master-burung/${encodeURIComponent(item.kode)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ aktif: item.aktif }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal memperbarui status spesies BAB 2.');
+  }
+  const latest = await fetchMasterBurungBab2Once();
+  notifyMasterListeners(latest);
+}
+
+export async function fetchCustomSpeciesReviewsOnce(): Promise<CustomSpeciesReviewItem[]> {
   try {
-    const ref = doc(db, MASTER_BURUNG_BAB2_COLLECTION, item.kode);
-    await setDoc(
-      ref,
-      sanitizeForFirestore({
-        ...item,
-        updatedAt: new Date().toISOString(),
-        updatedBy: actorName,
-      }),
-      { merge: true }
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    const resp = await authFetch('/api/custom-species-reviews', { method: 'GET' });
+    if (!resp.ok) return [];
+    const data = await resp.json().catch(() => ({}));
+    return Array.isArray(data?.items) ? (data.items as CustomSpeciesReviewItem[]) : [];
+  } catch {
+    return [];
   }
 }
 
 export function subscribeCustomSpeciesReviews(
   onUpdate: (items: CustomSpeciesReviewItem[]) => void
 ): () => void {
-  const colRef = collection(db, CUSTOM_SPECIES_REVIEWS_COLLECTION);
-  return onSnapshot(
-    colRef,
-    (snap) => {
-      const items = snap.docs
-        .map((d) => d.data() as CustomSpeciesReviewItem)
-        .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
-      onUpdate(items);
-    },
-    (err) => {
-      console.warn('custom_species_reviews listener error:', err?.message || err);
-    }
-  );
+  reviewListeners.add(onUpdate);
+  let active = true;
+  fetchCustomSpeciesReviewsOnce().then((items) => {
+    if (active) onUpdate(items);
+  });
+  return () => {
+    active = false;
+    reviewListeners.delete(onUpdate);
+  };
 }
 
 export async function submitCustomSpeciesForAdminReview(
   item: CustomSpeciesReviewItem
 ): Promise<void> {
-  const path = `${CUSTOM_SPECIES_REVIEWS_COLLECTION}/${item.id}`;
+  const isAdminReview = item.statusReview === 'Disetujui' || item.statusReview === 'Ditolak';
+  if (isAdminReview && item.id) {
+    const resp = await authFetch(`/api/custom-species-reviews/${encodeURIComponent(item.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        statusReview: item.statusReview,
+        catatanAdmin: item.catatanAdmin,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.ok) {
+      throw new Error(data?.error || 'Gagal meninjau usulan spesies.');
+    }
+  } else {
+    const resp = await authFetch('/api/custom-species-reviews', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        namaInput: item.namaInput,
+        reportId: item.reportId,
+        documentNumber: item.documentNumber,
+        reportType: item.reportType,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.ok) {
+      throw new Error(data?.error || 'Gagal mengirim usulan spesies baru.');
+    }
+  }
+  const latest = await fetchCustomSpeciesReviewsOnce();
+  reviewListeners.forEach((cb) => cb(latest));
+}
+
+export async function fetchOfficialReportSettingsOnce(): Promise<OfficialReportSettings> {
   try {
-    const ref = doc(db, CUSTOM_SPECIES_REVIEWS_COLLECTION, item.id);
-    await setDoc(ref, sanitizeForFirestore(item), { merge: true });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    const resp = await authFetch('/api/official-report-settings', { method: 'GET' });
+    if (!resp.ok) return DEFAULT_OFFICIAL_REPORT_SETTINGS;
+    const data = await resp.json().catch(() => ({}));
+    return (data?.settings as OfficialReportSettings) || DEFAULT_OFFICIAL_REPORT_SETTINGS;
+  } catch {
+    return DEFAULT_OFFICIAL_REPORT_SETTINGS;
   }
 }
 
 export function subscribeOfficialReportSettings(
   onUpdate: (settings: OfficialReportSettings) => void
 ): () => void {
-  const ref = doc(db, OFFICIAL_REPORT_SETTINGS_COLLECTION, 'default');
-  return onSnapshot(
-    ref,
-    (snap) => {
-      if (snap.exists()) {
-        const data = snap.data() as Partial<OfficialReportSettings>;
-        onUpdate({
-          id: 'default',
-          weatherExpiryMinutes: Number(data.weatherExpiryMinutes) > 0 ? Number(data.weatherExpiryMinutes) : 60,
-          worPeriodicIntervalMinutes:
-            Number(data.worPeriodicIntervalMinutes) > 0 ? Number(data.worPeriodicIntervalMinutes) : 30,
-          updatedAtIso: data.updatedAtIso || '',
-          updatedBy: data.updatedBy || 'Administrator',
-        });
-      } else {
-        onUpdate(DEFAULT_OFFICIAL_REPORT_SETTINGS);
-      }
-    },
-    () => {
-      onUpdate(DEFAULT_OFFICIAL_REPORT_SETTINGS);
-    }
-  );
+  settingsListeners.add(onUpdate);
+  let active = true;
+  fetchOfficialReportSettingsOnce().then((s) => {
+    if (active) onUpdate(s);
+  });
+  return () => {
+    active = false;
+    settingsListeners.delete(onUpdate);
+  };
 }
 
 export async function saveOfficialReportSettings(
   settings: OfficialReportSettings
 ): Promise<void> {
-  const path = `${OFFICIAL_REPORT_SETTINGS_COLLECTION}/default`;
-  try {
-    const ref = doc(db, OFFICIAL_REPORT_SETTINGS_COLLECTION, 'default');
-    await setDoc(ref, sanitizeForFirestore({ ...settings, id: 'default' }), { merge: true });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  const resp = await authFetch('/api/official-report-settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      weatherExpiryMinutes: settings.weatherExpiryMinutes,
+      worPeriodicIntervalMinutes: settings.worPeriodicIntervalMinutes,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.settings) {
+    throw new Error(data?.error || 'Gagal menyimpan pengaturan laporan resmi.');
   }
+  settingsListeners.forEach((cb) => cb(data.settings as OfficialReportSettings));
 }

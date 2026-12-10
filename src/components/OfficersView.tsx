@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Users,
-  Shield,
   Plus,
   Edit2,
   Trash2,
@@ -20,66 +19,107 @@ import {
   CheckCircle2,
   AlertTriangle,
   Clock,
-  Copy,
-  Check,
   RefreshCw,
+  Settings,
+  ShieldCheck,
+  Calendar,
+  Layers,
 } from 'lucide-react';
+import { RosterJadwalTab } from './RosterJadwalTab';
 import {
   exportOfficersToExcel,
   exportOfficersToPdf,
 } from '../utils/pageExportHandler';
 import {
   AccountStatusType,
+  AuthPolicySettings,
   DEFAULT_PLETON_LIST,
+  DinasAktifSummary,
+  JenisPenugasanType,
   PetugasWildlife,
   UserAccountProfile,
   UserRole,
+  isUnactivatedAccountStatus,
+  normalizeUserRoles,
 } from '../types';
 import {
+  DEFAULT_AUTH_POLICY,
+  createOfficerOnServer,
+  deactivateOfficerOnServer,
   downloadOfficersImportTemplate,
-  fetchAllUserProfilesForAdmin,
-  generateOneTimeTempPassword,
-  isInitialPasswordOver7Days,
-  nikToInternalEmail,
+  fetchAuthPolicySettings,
+  fetchServerOfficers,
+  importOfficersOnServer,
   normalizeNik,
   parseOfficersExcelFile,
-  provisionOfficerAccount,
+  resetOfficerPasswordOnServer,
   unlockOfficerAccount,
-  updateOfficerAccountMetadata,
+  updateAuthPolicySettings,
+  updateOfficerOnServer,
 } from '../firebase/authAccountService';
-import { recordAuditAction } from '../utils/auditLogger';
-import { auth } from '../firebase/config';
 
 interface OfficersViewProps {
   officers: PetugasWildlife[];
   isAdmin?: boolean;
+  currentUserProfile?: UserAccountProfile | null;
+  dinasAktif?: DinasAktifSummary | null;
+  serverEpochOffsetMs?: number;
+  activeMonth?: string;
+  onDinasRefresh?: () => Promise<void> | void;
   onSaveOfficer: (officer: PetugasWildlife) => void;
   onDeleteOfficer: (id: string) => void;
+  onSyncOfficers?: (list: PetugasWildlife[]) => void;
   onBlockedDelete?: (msg?: string) => void;
   onNotify?: (msg: string) => void;
+  onPolicyUpdated?: (policy: AuthPolicySettings) => void;
 }
+
+const ALL_ROLE_OPTIONS: UserRole[] = ['petugas', 'supervisor', 'department_head', 'admin'];
 
 const ROLE_LABELS: Record<UserRole, string> = {
   petugas: 'Petugas',
   supervisor: 'Supervisor',
-  admin: 'Administrator',
+  department_head: 'Department Head',
+  admin: 'Admin',
 };
 
 const ROLE_BADGE_CLASS: Record<UserRole, string> = {
   petugas: 'bg-[#E8F7F7] text-[#0E6B6E] border-[#79CDD0]/60',
   supervisor: 'bg-[#FFF4E5] text-[#9A5B00] border-[#FCB040]/60',
+  department_head: 'bg-[#EEF2FF] text-[#3730A3] border-[#818CF8]/60',
   admin: 'bg-[#F2F7E8] text-[#4A5D0E] border-[#A2C02F]/60',
 };
 
 function getEffectiveStatus(off: PetugasWildlife): AccountStatusType {
-  if (off.accountStatus) return off.accountStatus;
+  const raw = off.status || off.accountStatus;
+  if (raw === 'belum_diaktifkan') return 'belum_aktif';
+  if (raw) return raw;
   if (off.isActive === false) return 'nonaktif';
-  if (off.mustChangePassword) return 'belum_diaktifkan';
-  if (off.uid) return 'aktif';
-  return 'belum_diaktifkan';
+  if (off.mustChangePassword || off.wajib_ganti_password) return 'belum_aktif';
+  return 'belum_aktif';
 }
 
-function formatLoginTime(iso?: string): string {
+function isActivationWindowExpired(
+  off: PetugasWildlife,
+  policy: AuthPolicySettings
+): boolean {
+  if (typeof off.activationExpired === 'boolean') return off.activationExpired;
+  const st = getEffectiveStatus(off);
+  if (!isUnactivatedAccountStatus(st) && !off.mustChangePassword && !off.wajib_ganti_password) {
+    return false;
+  }
+  if (off.batas_aktivasi_at) {
+    const ms = Date.parse(off.batas_aktivasi_at);
+    if (!Number.isNaN(ms)) return Date.now() > ms;
+  }
+  const ref = off.initialPasswordSetAt;
+  if (!ref) return false;
+  const parsed = Date.parse(ref);
+  if (Number.isNaN(parsed)) return false;
+  return Date.now() - parsed > policy.activation_window_days * 24 * 60 * 60 * 1000;
+}
+
+function formatLoginTime(iso?: string | null): string {
   if (!iso) return 'Belum pernah login';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'Belum pernah login';
@@ -98,14 +138,22 @@ function formatLoginTime(iso?: string): string {
 export const OfficersView: React.FC<OfficersViewProps> = ({
   officers,
   isAdmin = false,
+  currentUserProfile = null,
+  dinasAktif = null,
+  serverEpochOffsetMs = 0,
+  activeMonth,
+  onDinasRefresh,
   onSaveOfficer,
   onDeleteOfficer,
+  onSyncOfficers,
   onBlockedDelete,
   onNotify,
+  onPolicyUpdated,
 }) => {
+  const [subTab, setSubTab] = useState<'jadwal' | 'rekap' | 'personel'>('jadwal');
   const [selectedPleton, setSelectedPleton] = useState<string>('Semua');
   const [statusFilter, setStatusFilter] = useState<
-    'semua' | 'aktif' | 'belum_diaktifkan' | 'over_7_days' | 'terkunci_nonaktif'
+    'semua' | 'aktif' | 'belum_aktif' | 'expired_aktivasi' | 'terkunci_nonaktif' | 'perlu_nik'
   >('semua');
   const [searchText, setSearchText] = useState<string>('');
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
@@ -113,12 +161,14 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Live synced user profiles from /users (Admin-only read)
-  const [userProfilesByUid, setUserProfilesByUid] = useState<Record<string, UserAccountProfile>>({});
-  const [userProfilesByOfficerId, setUserProfilesByOfficerId] = useState<
-    Record<string, UserAccountProfile>
-  >({});
+  const [serverOfficers, setServerOfficers] = useState<PetugasWildlife[] | null>(null);
   const [isSyncingUsers, setIsSyncingUsers] = useState<boolean>(false);
+
+  // Security Policy Settings (USULAN)
+  const [policy, setPolicy] = useState<AuthPolicySettings>(DEFAULT_AUTH_POLICY);
+  const [policyDraft, setPolicyDraft] = useState<AuthPolicySettings>(DEFAULT_AUTH_POLICY);
+  const [isPolicyOpen, setIsPolicyOpen] = useState<boolean>(false);
+  const [isSavingPolicy, setIsSavingPolicy] = useState<boolean>(false);
 
   // Excel import state
   const excelInputRef = useRef<HTMLInputElement | null>(null);
@@ -126,35 +176,36 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
   const [importSummary, setImportSummary] = useState<{
     total: number;
     created: number;
+    updated: number;
     skipped: number;
-    errors: string[];
   } | null>(null);
 
-  // One-time password display modal (Reset / Provision result)
-  const [tempPasswordModal, setTempPasswordModal] = useState<{
+  // Info modal after Create / Reset Password
+  const [resetResultModal, setResetResultModal] = useState<{
     officerName: string;
     nik: string;
-    password: string;
-    isInitialNik: boolean;
-    note?: string;
+    note: string;
+    isNew?: boolean;
   } | null>(null);
-  const [copiedPwd, setCopiedPwd] = useState(false);
 
-  const loadLiveUserProfiles = async () => {
+  const notify = (msg: string) => {
+    if (onNotify) onNotify(msg);
+  };
+
+  const loadServerData = async () => {
     if (!isAdmin) return;
     setIsSyncingUsers(true);
     try {
-      const profiles = await fetchAllUserProfilesForAdmin();
-      const byUid: Record<string, UserAccountProfile> = {};
-      const byOff: Record<string, UserAccountProfile> = {};
-      profiles.forEach((p) => {
-        if (p.uid) byUid[p.uid] = p;
-        if (p.officerId) byOff[p.officerId] = p;
-      });
-      setUserProfilesByUid(byUid);
-      setUserProfilesByOfficerId(byOff);
-    } catch (err) {
-      console.warn('Gagal memuat profil akun /users:', err);
+      const [list, settings] = await Promise.all([
+        fetchServerOfficers(),
+        fetchAuthPolicySettings().catch(() => DEFAULT_AUTH_POLICY),
+      ]);
+      setServerOfficers(list);
+      onSyncOfficers?.(list);
+      setPolicy(settings);
+      setPolicyDraft(settings);
+    } catch (err: any) {
+      console.warn('Gagal memuat data personel dari server:', err?.message || err);
     } finally {
       setIsSyncingUsers(false);
     }
@@ -162,102 +213,79 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
 
   useEffect(() => {
     if (isAdmin) {
-      loadLiveUserProfiles();
+      loadServerData();
     }
   }, [isAdmin]);
 
-  // Merge live /users status onto officers list
-  const mergedOfficers = useMemo(() => {
-    return officers.map((off) => {
-      const live =
-        (off.uid && userProfilesByUid[off.uid]) ||
-        userProfilesByOfficerId[off.id];
-      if (!live) return off;
-      return {
-        ...off,
-        nik: live.nik || off.nik,
-        role: live.role || off.role || 'petugas',
-        accountStatus: live.accountStatus || off.accountStatus,
-        mustChangePassword: live.mustChangePassword,
-        initialPasswordSetAt: live.initialPasswordSetAt || off.initialPasswordSetAt,
-        lastLoginAt: live.lastLoginAt || off.lastLoginAt,
-        lockedUntil: live.lockedUntil ?? off.lockedUntil,
-        uid: live.uid || off.uid,
-        isActive: live.accountStatus !== 'nonaktif',
-      };
-    });
-  }, [officers, userProfilesByUid, userProfilesByOfficerId]);
+  const effectiveOfficers = serverOfficers || officers;
 
   const stats = useMemo(() => {
     let aktif = 0;
-    let belumDiaktifkan = 0;
-    let over7Days = 0;
+    let belumAktif = 0;
+    let expiredAktivasi = 0;
     let terkunciNonaktif = 0;
+    let perluNik = 0;
 
-    mergedOfficers.forEach((o) => {
+    effectiveOfficers.forEach((o) => {
       const st = getEffectiveStatus(o);
       if (st === 'aktif') aktif++;
-      if (st === 'belum_diaktifkan') belumDiaktifkan++;
+      if (isUnactivatedAccountStatus(st)) belumAktif++;
       if (st === 'terkunci' || st === 'nonaktif') terkunciNonaktif++;
-      if (isInitialPasswordOver7Days(o.mustChangePassword, o.initialPasswordSetAt)) {
-        over7Days++;
-      }
+      if (isActivationWindowExpired(o, policy)) expiredAktivasi++;
+      if (o.needsNikVerification || !normalizeNik(o.nik)) perluNik++;
     });
+
     return {
-      total: mergedOfficers.length,
+      total: effectiveOfficers.length,
       aktif,
-      belumDiaktifkan,
-      over7Days,
+      belumAktif,
+      expiredAktivasi,
       terkunciNonaktif,
+      perluNik,
     };
-  }, [mergedOfficers]);
+  }, [effectiveOfficers, policy]);
 
   const filtered = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    return mergedOfficers.filter((o) => {
+    return effectiveOfficers.filter((o) => {
       if (selectedPleton !== 'Semua' && o.pleton !== selectedPleton) return false;
       const st = getEffectiveStatus(o);
       if (statusFilter === 'aktif' && st !== 'aktif') return false;
-      if (statusFilter === 'belum_diaktifkan' && st !== 'belum_diaktifkan') return false;
-      if (
-        statusFilter === 'over_7_days' &&
-        !isInitialPasswordOver7Days(o.mustChangePassword, o.initialPasswordSetAt)
-      ) {
+      if (statusFilter === 'belum_aktif' && !isUnactivatedAccountStatus(st)) return false;
+      if (statusFilter === 'expired_aktivasi' && !isActivationWindowExpired(o, policy)) {
         return false;
       }
       if (statusFilter === 'terkunci_nonaktif' && st !== 'terkunci' && st !== 'nonaktif') {
         return false;
       }
+      if (statusFilter === 'perlu_nik' && !o.needsNikVerification && normalizeNik(o.nik)) {
+        return false;
+      }
       if (q) {
         const nikStr = (o.nik || '').toLowerCase();
+        const nipLapStr = (o.nip_laporan || '').toLowerCase();
         const nameStr = (o.nama || '').toLowerCase();
         const jabStr = (o.jabatan || '').toLowerCase();
-        if (!nikStr.includes(q) && !nameStr.includes(q) && !jabStr.includes(q)) return false;
+        if (
+          !nikStr.includes(q) &&
+          !nipLapStr.includes(q) &&
+          !nameStr.includes(q) &&
+          !jabStr.includes(q)
+        ) {
+          return false;
+        }
       }
       return true;
     });
-  }, [mergedOfficers, selectedPleton, statusFilter, searchText]);
+  }, [effectiveOfficers, selectedPleton, statusFilter, searchText, policy]);
 
   const pletonCounts = DEFAULT_PLETON_LIST.reduce((acc, p) => {
-    acc[p] = mergedOfficers.filter((o) => o.pleton === p).length;
+    acc[p] = effectiveOfficers.filter((o) => o.pleton === p).length;
     return acc;
   }, {} as Record<string, number>);
 
-  if (!isAdmin) {
-    return (
-      <div className="bg-white rounded-2xl p-6 border border-[#F26657]/50 text-center space-y-2 max-w-lg mx-auto mt-6">
-        <Lock className="w-8 h-8 text-[#B92B1C] mx-auto" />
-        <h2 className="text-base font-bold text-[#263238]">Akses Terbatas — Menu Pleton</h2>
-        <p className="text-xs text-[#64748B]">
-          Hanya Administrator yang berwenang mengelola daftar personel pleton dan akun login NIK.
-        </p>
-      </div>
-    );
-  }
-
-  const notify = (msg: string) => {
-    if (onNotify) onNotify(msg);
-  };
+  const effectiveSubTab: 'jadwal' | 'rekap' | 'personel' =
+    !isAdmin && subTab === 'personel' ? 'jadwal' : subTab;
 
   const handleOpenAdd = () => {
     setFormError(null);
@@ -266,9 +294,12 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
       nama: '',
       nik: '',
       pleton: selectedPleton === 'Semua' ? 'Pleton Alpha' : selectedPleton,
-      jabatan: 'Patrol Officer',
+      jabatan: 'WILDLIFE HAZARD OFFICER',
       role: 'petugas',
-      accountStatus: 'belum_diaktifkan',
+      peran: ['petugas'],
+      jenis_penugasan: 'Tetap',
+      accountStatus: 'belum_aktif',
+      status: 'belum_aktif',
       mustChangePassword: true,
       isActive: true,
     });
@@ -277,35 +308,54 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
 
   const handleOpenEdit = (off: PetugasWildlife) => {
     setFormError(null);
+    const roles = normalizeUserRoles(off);
     setEditingOfficer({
       ...off,
-      nik: off.nik || normalizeNik(off.nip),
-      role: off.role || 'petugas',
+      nik: off.nik || '',
+      role: roles[0],
+      peran: roles,
+      jenis_penugasan: off.jenis_penugasan || 'Tetap',
       accountStatus: getEffectiveStatus(off),
+      status: getEffectiveStatus(off),
     });
     setIsModalOpen(true);
   };
 
-  const handleDelete = (off: PetugasWildlife) => {
+  const handleDeactivate = async (off: PetugasWildlife) => {
     if (!isAdmin) {
       onBlockedDelete?.();
       return;
     }
-    if (confirm(`Hapus personel "${off.nama}" dan cabut akses loginnya?`)) {
-      onDeleteOfficer(off.id);
-      if (off.uid) {
-        updateOfficerAccountMetadata(off, { accountStatus: 'nonaktif' }).catch(() => {});
-      }
-      recordAuditAction(
-        {
-          action: 'ACCOUNT_STATUS_CHANGE',
-          module: 'officers',
-          recordId: off.id,
-          recordSummary: `Hapus & nonaktifkan akun personel ${off.nama} (${off.pleton})`,
-        },
-        auth.currentUser
-      ).catch(() => {});
+    if (!confirm(`Nonaktifkan akun "${off.nama}" dan cabut seluruh sesi aktifnya?`)) return;
+    try {
+      const updated = await deactivateOfficerOnServer(off.id);
+      onSaveOfficer(updated);
+      await loadServerData();
+      notify(`Akun ${off.nama} berhasil dinonaktifkan dan sesi dicabut.`);
+    } catch (err: any) {
+      notify(err?.message || 'Gagal menonaktifkan akun personel.');
     }
+  };
+
+  const toggleEditingRole = (roleToToggle: UserRole) => {
+    if (!editingOfficer) return;
+    const current = new Set(normalizeUserRoles(editingOfficer));
+    if (current.has(roleToToggle)) {
+      if (current.size <= 1) {
+        setFormError('Minimal satu peran harus dipilih untuk personel.');
+        return;
+      }
+      current.delete(roleToToggle);
+    } else {
+      current.add(roleToToggle);
+    }
+    setFormError(null);
+    const nextArr = Array.from(current);
+    setEditingOfficer({
+      ...editingOfficer,
+      peran: nextArr,
+      role: nextArr[0],
+    });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -315,118 +365,70 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
 
     const nama = editingOfficer.nama.trim();
     const cleanNik = normalizeNik(editingOfficer.nik);
+    const peran = normalizeUserRoles(editingOfficer);
+    const jenis_penugasan: JenisPenugasanType = editingOfficer.jenis_penugasan || 'Tetap';
+
     if (!nama) {
       setFormError('Nama lengkap wajib diisi.');
       return;
     }
-    if (!cleanNik || cleanNik.length < 4) {
-      setFormError('NIK karyawan wajib diisi (minimal 4 karakter huruf/angka).');
+    if (editingOfficer.nik && editingOfficer.nik.trim() && cleanNik.length < 4) {
+      setFormError('NIK karyawan minimal 4 karakter huruf/angka.');
       return;
     }
 
-    // Check unique NIK across officers
-    const duplicate = mergedOfficers.find(
-      (o) => o.id !== editingOfficer.id && normalizeNik(o.nik) === cleanNik
-    );
-    if (duplicate) {
-      setFormError(`NIK "${cleanNik}" sudah terdaftar atas nama ${duplicate.nama}. NIK harus unik.`);
-      return;
+    if (cleanNik) {
+      const duplicate = effectiveOfficers.find(
+        (o) => o.id !== editingOfficer.id && normalizeNik(o.nik) === cleanNik
+      );
+      if (duplicate) {
+        setFormError(`NIK "${cleanNik}" sudah terdaftar atas nama ${duplicate.nama}. NIK harus unik.`);
+        return;
+      }
     }
 
     setIsSaving(true);
     try {
-      const existing = editingOfficer.id
-        ? mergedOfficers.find((o) => o.id === editingOfficer.id)
-        : undefined;
-
-      if (!existing || !existing.uid) {
-        // Provision new Firebase Auth account with username = NIK, initial password = NIK
-        const res = await provisionOfficerAccount({
-          ...editingOfficer,
+      if (!editingOfficer.id) {
+        const created = await createOfficerOnServer({
           nama,
-          nik: cleanNik,
-          role: editingOfficer.role || 'petugas',
-          accountStatus: 'belum_diaktifkan',
-          mustChangePassword: true,
+          nik: cleanNik || undefined,
+          pleton: editingOfficer.pleton,
+          jabatan: editingOfficer.jabatan,
+          peran,
+          jenis_penugasan,
+          nip_laporan: editingOfficer.nip_laporan || null,
         });
-
-        if (!res.success) {
-          setFormError(res.error || 'Gagal membuat akun personel.');
-          setIsSaving(false);
-          return;
-        }
-
-        onSaveOfficer(res.officer);
-        await loadLiveUserProfiles();
+        onSaveOfficer(created);
+        await loadServerData();
         setIsModalOpen(false);
         setEditingOfficer(null);
-
-        recordAuditAction(
-          {
-            action: 'ACCOUNT_STATUS_CHANGE',
-            module: 'officers',
-            recordId: res.officer.id,
-            recordSummary: `Buat akun baru personel ${res.officer.nama} (${res.officer.pleton}, peran: ${ROLE_LABELS[res.officer.role || 'petugas']})`,
-          },
-          auth.currentUser
-        ).catch(() => {});
-
-        setTempPasswordModal({
-          officerName: res.officer.nama,
-          nik: cleanNik,
-          password: cleanNik,
-          isInitialNik: true,
-          note: 'Akun otomatis dibuat dengan status "Belum diaktifkan". Personel wajib mengganti kata sandi saat login pertama (maks. 7 hari).',
-        });
+        if (created.nik) {
+          setResetResultModal({
+            officerName: created.nama,
+            nik: created.nik,
+            isNew: true,
+            note: `Akun otomatis dibuat dengan Username = NIK dan Kata Sandi Awal = NIK. Personel wajib mengganti sandi saat login pertama dalam batas ${policy.activation_window_days} hari.`,
+          });
+        } else {
+          notify(`Data ${created.nama} disimpan dengan status [VERIFIKASI] (NIK belum diisi).`);
+        }
       } else {
-        // Update existing personnel profile, role, pleton, or status
-        const oldRole = existing.role || 'petugas';
-        const newRole = editingOfficer.role || 'petugas';
-        const oldStatus = getEffectiveStatus(existing);
-        const newStatus = editingOfficer.accountStatus || oldStatus;
-
-        const updated = await updateOfficerAccountMetadata(
-          {
-            ...existing,
-            nama,
-            nik: cleanNik,
-            pleton: editingOfficer.pleton,
-            jabatan: editingOfficer.jabatan,
-          },
-          {
-            role: newRole,
-            accountStatus: newStatus,
-          }
-        );
-
+        const updated = await updateOfficerOnServer(editingOfficer.id, {
+          nama,
+          nik: cleanNik || null,
+          pleton: editingOfficer.pleton,
+          jabatan: editingOfficer.jabatan,
+          peran,
+          jenis_penugasan,
+          nip_laporan: editingOfficer.nip_laporan || null,
+          status: getEffectiveStatus(editingOfficer),
+        });
         onSaveOfficer(updated);
-        await loadLiveUserProfiles();
+        await loadServerData();
         setIsModalOpen(false);
         setEditingOfficer(null);
-
-        if (oldRole !== newRole) {
-          recordAuditAction(
-            {
-              action: 'ROLE_CHANGE',
-              module: 'officers',
-              recordId: updated.id,
-              recordSummary: `Ubah peran ${updated.nama}: ${ROLE_LABELS[oldRole]} -> ${ROLE_LABELS[newRole]}`,
-            },
-            auth.currentUser
-          ).catch(() => {});
-        }
-        if (oldStatus !== newStatus) {
-          recordAuditAction(
-            {
-              action: 'ACCOUNT_STATUS_CHANGE',
-              module: 'officers',
-              recordId: updated.id,
-              recordSummary: `Ubah status akun ${updated.nama}: ${oldStatus} -> ${newStatus}`,
-            },
-            auth.currentUser
-          ).catch(() => {});
-        }
-        notify(`Data & hak akses ${updated.nama} berhasil diperbarui.`);
+        notify(`Data & peran ${updated.nama} berhasil diperbarui.`);
       }
     } catch (err: any) {
       setFormError(err?.message || 'Terjadi kesalahan saat menyimpan data personel.');
@@ -438,124 +440,59 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
   const handleToggleActiveStatus = async (off: PetugasWildlife) => {
     const cur = getEffectiveStatus(off);
     const nextStatus: AccountStatusType =
-      cur === 'nonaktif' ? (off.mustChangePassword ? 'belum_diaktifkan' : 'aktif') : 'nonaktif';
+      cur === 'nonaktif' ? (off.mustChangePassword || off.wajib_ganti_password ? 'belum_aktif' : 'aktif') : 'nonaktif';
 
-    const updated = await updateOfficerAccountMetadata(off, { accountStatus: nextStatus });
-    onSaveOfficer(updated);
-    await loadLiveUserProfiles();
-
-    recordAuditAction(
-      {
-        action: 'ACCOUNT_STATUS_CHANGE',
-        module: 'officers',
-        recordId: off.id,
-        recordSummary: `${nextStatus === 'nonaktif' ? 'Nonaktifkan' : 'Aktifkan kembali'} akun ${off.nama} (${off.pleton})`,
-      },
-      auth.currentUser
-    ).catch(() => {});
-
-    notify(
-      nextStatus === 'nonaktif'
-        ? `Akun ${off.nama} dinonaktifkan. Sesi aktifnya otomatis dicabut.`
-        : `Akun ${off.nama} diaktifkan kembali.`
-    );
+    try {
+      const updated = await updateOfficerOnServer(off.id, { status: nextStatus });
+      onSaveOfficer(updated);
+      await loadServerData();
+      notify(
+        nextStatus === 'nonaktif'
+          ? `Akun ${off.nama} dinonaktifkan. Seluruh sesi aktifnya dicabut.`
+          : `Akun ${off.nama} diaktifkan kembali.`
+      );
+    } catch (err: any) {
+      notify(err?.message || 'Gagal mengubah status akun.');
+    }
   };
 
   const handleUnlock = async (off: PetugasWildlife) => {
-    const updated = await unlockOfficerAccount(off);
-    onSaveOfficer(updated);
-    await loadLiveUserProfiles();
-
-    recordAuditAction(
-      {
-        action: 'ACCOUNT_UNLOCKED',
-        module: 'officers',
-        recordId: off.id,
-        recordSummary: `Administrator membuka kunci akun ${off.nama} (${off.pleton})`,
-      },
-      auth.currentUser
-    ).catch(() => {});
-
-    notify(`Kunci sementara akun ${off.nama} berhasil dibuka.`);
+    try {
+      const updated = await unlockOfficerAccount(off);
+      onSaveOfficer(updated);
+      await loadServerData();
+      notify(`Kunci sementara akun ${off.nama} berhasil dibuka.`);
+    } catch (err: any) {
+      notify(err?.message || 'Gagal membuka kunci akun.');
+    }
   };
 
   const handleResetPassword = async (off: PetugasWildlife) => {
     const cleanNik = normalizeNik(off.nik);
     if (!cleanNik) {
-      notify('Personel belum memiliki NIK. Edit personel dan tambahkan NIK terlebih dahulu.');
+      notify('NIK personel masih kosong ([VERIFIKASI]). Klik Edit untuk mengisi NIK terlebih dahulu.');
       return;
     }
-
-    const tempPwd = generateOneTimeTempPassword(cleanNik);
-    const nowIso = new Date().toISOString();
-
-    if (!off.uid) {
-      // Not yet provisioned in Auth: provision fresh using tempPwd
-      const res = await provisionOfficerAccount(
-        {
-          ...off,
-          nik: cleanNik,
-          accountStatus: 'belum_diaktifkan',
-          mustChangePassword: true,
-          initialPasswordSetAt: nowIso,
-        },
-        { customInitialPassword: tempPwd }
-      );
-      if (!res.success) {
-        notify(res.error || 'Gagal membuat password sementara.');
-        return;
-      }
+    if (
+      !confirm(
+        `Reset kata sandi ${off.nama} (NIK ${cleanNik}) kembali ke password awal = NIK dan cabut sesi aktifnya?`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await resetOfficerPasswordOnServer(off.id);
       onSaveOfficer(res.officer);
-      await loadLiveUserProfiles();
-      recordAuditAction(
-        {
-          action: 'PASSWORD_RESET',
-          module: 'officers',
-          recordId: res.officer.id,
-          recordSummary: `Reset & aktivasi sandi sementara untuk ${off.nama}`,
-        },
-        auth.currentUser
-      ).catch(() => {});
-      setTempPasswordModal({
+      await loadServerData();
+      setResetResultModal({
         officerName: off.nama,
         nik: cleanNik,
-        password: tempPwd,
-        isInitialNik: false,
-        note: 'Kata sandi sementara acak ini hanya ditampilkan SATU KALI. Personel wajib menggantinya saat login berikutnya.',
+        isNew: false,
+        note: `Kata sandi ${off.nama} telah direset ke NIK karyawan, status akun disetel ke Belum Aktif (wajib ganti sandi dalam ${policy.activation_window_days} hari), dan seluruh sesi aktifnya telah dicabut.`,
       });
-      return;
+    } catch (err: any) {
+      notify(err?.message || 'Gagal mereset kata sandi.');
     }
-
-    // Existing Auth UID: flag mandatory password change in Firestore + attempt re-provision guidance
-    const updated = await updateOfficerAccountMetadata(off, {
-      accountStatus: 'belum_diaktifkan',
-      mustChangePassword: true,
-      initialPasswordSetAt: nowIso,
-      failedLoginAttempts: 0,
-      lockedUntil: null,
-    });
-    onSaveOfficer(updated);
-    await loadLiveUserProfiles();
-
-    recordAuditAction(
-      {
-        action: 'PASSWORD_RESET',
-        module: 'officers',
-        recordId: off.id,
-        recordSummary: `Reset status sandi wajib ganti untuk ${off.nama} (${off.pleton})`,
-      },
-      auth.currentUser
-    ).catch(() => {});
-
-    // On Firebase Client SDK Starter Tier, Admin cannot overwrite another user's existing password without Console/Admin SDK.
-    // Clear explanation if user forgot password vs when they know current/temporary password.
-    setTempPasswordModal({
-      officerName: off.nama,
-      nik: cleanNik,
-      password: tempPwd,
-      isInitialNik: false,
-      note: `Status akun "${off.nama}" disetel ke "Belum diaktifkan" (wajib ganti sandi). Catatan Starter Tier: jika personel benar-benar lupa sandi lamanya, hapus user "${nikToInternalEmail(cleanNik)}" di Firebase Console -> Authentication -> Users lalu klik "Edit & Simpan" agar sandi awal NIK/sementara baru aktif.`,
-    });
   };
 
   const handleExcelFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -573,88 +510,144 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
         return;
       }
 
-      const existingNiks = new Set(mergedOfficers.map((o) => normalizeNik(o.nik)).filter(Boolean));
-      let created = 0;
-      let skipped = 0;
-      const errors: string[] = [];
-
-      for (const row of rows) {
-        if (existingNiks.has(row.nik)) {
-          skipped++;
-          errors.push(`NIK ${row.nik} (${row.nama}): dilewati karena sudah terdaftar.`);
-          continue;
-        }
-        const res = await provisionOfficerAccount({
-          id: '',
-          nik: row.nik,
-          nama: row.nama,
-          pleton: row.pleton,
-          role: row.role,
-          jabatan: row.jabatan || 'Patrol Officer',
-          accountStatus: 'belum_diaktifkan',
-          mustChangePassword: true,
-          isActive: true,
-        });
-        if (res.success) {
-          created++;
-          existingNiks.add(row.nik);
-          onSaveOfficer(res.officer);
-        } else {
-          errors.push(`NIK ${row.nik} (${row.nama}): ${res.error || 'gagal dibuat'}`);
-        }
-      }
-
-      await loadLiveUserProfiles();
-      recordAuditAction(
-        {
-          action: 'BATCH_IMPORT',
-          module: 'officers',
-          recordId: `import-pleton-${Date.now()}`,
-          recordSummary: `Import Excel Pleton: ${created} akun dibuat, ${skipped} dilewati (total ${rows.length} baris)`,
-        },
-        auth.currentUser
-      ).catch(() => {});
-
-      setImportSummary({ total: rows.length, created, skipped, errors });
+      const res = await importOfficersOnServer(rows);
+      setServerOfficers(res.officers);
+      onSyncOfficers?.(res.officers);
+      setImportSummary({
+        total: rows.length,
+        created: res.createdCount,
+        updated: res.updatedCount,
+        skipped: res.skippedCount,
+      });
     } catch (err: any) {
-      notify('Gagal membaca file Excel: ' + (err?.message || 'Format tidak valid'));
+      notify('Gagal mengimpor file Excel: ' + (err?.message || 'Format tidak valid'));
     } finally {
       setIsImporting(false);
     }
   };
 
-  const handleCopyTempPwd = async (pwd: string) => {
+  const handleSavePolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingPolicy(true);
     try {
-      await navigator.clipboard.writeText(pwd);
-      setCopiedPwd(true);
-      setTimeout(() => setCopiedPwd(false), 2000);
-    } catch {}
+      const saved = await updateAuthPolicySettings(policyDraft);
+      setPolicy(saved);
+      setPolicyDraft(saved);
+      onPolicyUpdated?.(saved);
+      notify('Pengaturan kebijakan keamanan login (USULAN) berhasil disimpan.');
+    } catch (err: any) {
+      notify(err?.message || 'Gagal menyimpan pengaturan keamanan.');
+    } finally {
+      setIsSavingPolicy(false);
+    }
   };
 
   return (
     <div className="space-y-5 pb-12">
-      {/* Header */}
-      <div className="bg-white rounded-xl p-5 border border-[#E5E7EB] shadow-[0_2px_10px_-2px_rgba(38,50,56,0.06)] flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-bold text-[#263238] flex items-center gap-2">
-            <Users className="w-5 h-5 text-[#0E6B6E]" />
-            <span>Manajemen Personel Pleton &amp; Akun NIK</span>
-          </h2>
+      {/* Sub-Menu Navigation */}
+      <div className="bg-white rounded-xl p-2 border border-[#E5E7EB] shadow-[0_2px_10px_-2px_rgba(38,50,56,0.06)] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSubTab('jadwal')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+              effectiveSubTab === 'jadwal'
+                ? 'bg-[#0E6B6E] text-white shadow-xs'
+                : 'bg-[#F5F7F9] text-[#475569] hover:bg-[#E8F7F7] hover:text-[#0E6B6E]'
+            }`}
+          >
+            <Calendar className="w-3.5 h-3.5" />
+            <span>Jadwal Dinas &amp; Dinas Aktif</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('rekap')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+              effectiveSubTab === 'rekap'
+                ? 'bg-[#0E6B6E] text-white shadow-xs'
+                : 'bg-[#F5F7F9] text-[#475569] hover:bg-[#E8F7F7] hover:text-[#0E6B6E]'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Rekap Pleton (5 Regu)</span>
+          </button>
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setSubTab('personel')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                effectiveSubTab === 'personel'
+                  ? 'bg-[#0E6B6E] text-white shadow-xs'
+                  : 'bg-[#F5F7F9] text-[#475569] hover:bg-[#E8F7F7] hover:text-[#0E6B6E]'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>Personel &amp; Akun NIK (Admin)</span>
+            </button>
+          )}
+        </div>
+
+        {!isAdmin && (
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB] text-[11px] text-[#64748B]">
+            <Lock className="w-3 h-3 text-[#0E6B6E]" />
+            <span>Mode Baca — Perubahan jadwal &amp; akun hanya oleh Admin</span>
+          </div>
+        )}
+      </div>
+
+      {/* Tab 1 & 2: Jadwal Dinas / Rekap Pleton */}
+      {(effectiveSubTab === 'jadwal' || effectiveSubTab === 'rekap') && (
+        <RosterJadwalTab
+          isAdmin={isAdmin}
+          viewMode={effectiveSubTab}
+          currentUserProfile={currentUserProfile}
+          dinasAktif={dinasAktif}
+          serverEpochOffsetMs={serverEpochOffsetMs}
+          activeMonth={activeMonth}
+          onDinasRefresh={onDinasRefresh}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Tab 3 (Admin-Only): Manajemen Personel Pleton & Akun NIK */}
+      {isAdmin && effectiveSubTab === 'personel' && (
+        <>
+          {/* Header */}
+          <div className="bg-white rounded-xl p-5 border border-[#E5E7EB] shadow-[0_2px_10px_-2px_rgba(38,50,56,0.06)] flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-bold text-[#263238] flex items-center gap-2">
+                <Users className="w-5 h-5 text-[#0E6B6E]" />
+                <span>Manajemen Personel Pleton &amp; Akun NIK</span>
+              </h2>
           <p className="text-xs text-[#64748B]">
-            Sumber akun tunggal WHU Operational CGK (Username = NIK, Sandi Awal = NIK, Wajib Ganti Saat Login Pertama)
+            Autentikasi sisi server (Username = NIK, Sandi Awal = NIK untuk akun personel, Wajib Ganti Saat Login Pertama)
           </p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            onClick={loadLiveUserProfiles}
+            onClick={() => setIsPolicyOpen((p) => !p)}
+            className={`px-3 py-2 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition cursor-pointer ${
+              isPolicyOpen
+                ? 'bg-[#FFF4E5] border-[#FCB040] text-[#9A5B00]'
+                : 'bg-white hover:bg-[#F5F7F9] text-[#263238] border-[#CBD5E1]'
+            }`}
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span>Kebijakan Keamanan</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={loadServerData}
             disabled={isSyncingUsers}
             className="bg-white hover:bg-[#F5F7F9] text-[#263238] border border-[#CBD5E1] font-semibold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition cursor-pointer"
-            title="Segarkan status login & aktivasi akun dari Cloud Firestore"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncingUsers ? 'animate-spin' : ''}`} />
-            <span>Segarkan Status</span>
+            <span>Segarkan</span>
           </button>
 
           <button
@@ -663,7 +656,7 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
             className="bg-white hover:bg-[#F5F7F9] text-[#263238] border border-[#CBD5E1] font-semibold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-[#0E6B6E]" />
-            <span>Template Excel</span>
+            <span>Template</span>
           </button>
 
           <input
@@ -680,12 +673,12 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
             className="bg-[#E8F7F7] hover:bg-[#D5EFF0] text-[#0E6B6E] border border-[#79CDD0] font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>{isImporting ? 'Mengimpor...' : 'Import Excel Pleton'}</span>
+            <span>{isImporting ? 'Mengimpor...' : 'Import Excel'}</span>
           </button>
 
           <button
             type="button"
-            onClick={() => exportOfficersToExcel(mergedOfficers)}
+            onClick={() => exportOfficersToExcel(effectiveOfficers)}
             className="bg-[#F2F7E8] hover:bg-[#A2C02F]/30 text-[#4A5D0E] border border-[#A2C02F]/60 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition shadow-xs cursor-pointer"
             title="Export Daftar Pleton ke Excel (Tanpa NIK)"
           >
@@ -695,7 +688,7 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
 
           <button
             type="button"
-            onClick={() => exportOfficersToPdf(mergedOfficers)}
+            onClick={() => exportOfficersToPdf(effectiveOfficers)}
             className="bg-[#FFF0EE] hover:bg-[#F26657]/20 text-[#B92B1C] border border-[#F26657]/50 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition shadow-xs cursor-pointer"
             title="Cetak PDF Resmi (Tanpa NIK)"
           >
@@ -709,39 +702,212 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
             className="bg-[#0E6B6E] hover:bg-[#0A5457] text-white font-bold px-3.5 py-2 rounded-xl text-xs flex items-center gap-1.5 transition shadow-xs cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            <span>Tambah Personel Baru</span>
+            <span>Tambah Personel</span>
           </button>
         </div>
       </div>
 
-      {/* Import Result Banner */}
-      {importSummary && (
-        <div className="bg-white border border-[#79CDD0] rounded-xl p-4 text-xs space-y-2 shadow-xs">
-          <div className="flex items-center justify-between">
-            <span className="font-bold text-[#0E6B6E] flex items-center gap-1.5">
-              <CheckCircle2 className="w-4 h-4" />
-              Hasil Import Excel Pleton: {importSummary.created} akun dibuat, {importSummary.skipped} dilewati (dari {importSummary.total} baris)
-            </span>
+      {/* Collapsible Security Policy Panel (USULAN) */}
+      {isPolicyOpen && (
+        <form
+          onSubmit={handleSavePolicy}
+          className="bg-white rounded-xl p-5 border border-[#FCB040] shadow-xs space-y-4 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-[#9A5B00]" />
+              <div>
+                <h3 className="font-bold text-sm text-[#263238]">
+                  Pengaturan Kebijakan Keamanan Autentikasi (USULAN)
+                </h3>
+                <p className="text-[11px] text-[#64748B]">
+                  Nilai bawaan sesuai standar keamanan; Admin dapat menyesuaikan parameter di bawah.
+                </p>
+              </div>
+            </div>
             <button
               type="button"
-              onClick={() => setImportSummary(null)}
+              onClick={() => setIsPolicyOpen(false)}
               className="text-[#64748B] hover:text-[#263238] cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
-          {importSummary.errors.length > 0 && (
-            <ul className="list-disc pl-5 text-[11px] text-[#9A5B00] space-y-0.5 max-h-28 overflow-y-auto">
-              {importSummary.errors.map((err, i) => (
-                <li key={i}>{err}</li>
-              ))}
-            </ul>
-          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+            <div>
+              <label className="font-bold text-[#263238] block mb-1">
+                Min. Panjang Sandi (min 10)
+              </label>
+              <input
+                type="number"
+                min={10}
+                max={64}
+                value={policyDraft.min_password_length}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    min_password_length: Math.max(10, Number(e.target.value) || 10),
+                  })
+                }
+                className="w-full border border-[#CBD5E1] rounded-lg px-2.5 py-1.5 font-semibold"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-[#263238] block mb-1">
+                Batas Ganti Sandi Awal (Hari)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={30}
+                value={policyDraft.activation_window_days}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    activation_window_days: Math.max(1, Number(e.target.value) || 3),
+                  })
+                }
+                className="w-full border border-[#CBD5E1] rounded-lg px-2.5 py-1.5 font-semibold"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-[#263238] block mb-1">
+                Gagal Login Akun Aktif
+              </label>
+              <input
+                type="number"
+                min={3}
+                max={10}
+                value={policyDraft.max_failed_attempts}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    max_failed_attempts: Math.max(3, Number(e.target.value) || 5),
+                  })
+                }
+                className="w-full border border-[#CBD5E1] rounded-lg px-2.5 py-1.5 font-semibold"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-[#263238] block mb-1">
+                Gagal Login Akun Belum Aktif
+              </label>
+              <input
+                type="number"
+                min={2}
+                max={10}
+                value={policyDraft.unactivated_max_failed_attempts}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    unactivated_max_failed_attempts: Math.max(2, Number(e.target.value) || 3),
+                  })
+                }
+                className="w-full border border-[#CBD5E1] rounded-lg px-2.5 py-1.5 font-semibold"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-[#263238] block mb-1">
+                Durasi Kunci Akun (Menit)
+              </label>
+              <input
+                type="number"
+                min={5}
+                max={120}
+                value={policyDraft.lockout_minutes}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    lockout_minutes: Math.max(5, Number(e.target.value) || 15),
+                  })
+                }
+                className="w-full border border-[#CBD5E1] rounded-lg px-2.5 py-1.5 font-semibold"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-[#263238] block mb-1">
+                Sesi Idle Kedaluwarsa (Menit)
+              </label>
+              <input
+                type="number"
+                min={15}
+                max={1440}
+                value={policyDraft.idle_timeout_minutes}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    idle_timeout_minutes: Math.max(15, Number(e.target.value) || 480),
+                  })
+                }
+                className="w-full border border-[#CBD5E1] rounded-lg px-2.5 py-1.5 font-semibold"
+              />
+            </div>
+
+            <div>
+              <label className="font-bold text-[#263238] block mb-1">
+                Sesi Absolut Maks (Jam, &ge;12)
+              </label>
+              <input
+                type="number"
+                min={12}
+                max={72}
+                value={policyDraft.absolute_timeout_hours}
+                onChange={(e) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    absolute_timeout_hours: Math.max(12, Number(e.target.value) || 12),
+                  })
+                }
+                className="w-full border border-[#CBD5E1] rounded-lg px-2.5 py-1.5 font-semibold"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-[#E5E7EB]">
+            <button
+              type="button"
+              onClick={() => setPolicyDraft(policy)}
+              className="px-3 py-1.5 rounded-lg border border-[#CBD5E1] text-[#64748B] font-semibold cursor-pointer"
+            >
+              Reset Form
+            </button>
+            <button
+              type="submit"
+              disabled={isSavingPolicy}
+              className="px-4 py-1.5 rounded-lg bg-[#0E6B6E] hover:bg-[#0A5457] text-white font-bold cursor-pointer disabled:opacity-60"
+            >
+              {isSavingPolicy ? 'Menyimpan...' : 'Simpan Kebijakan'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Import Result Banner */}
+      {importSummary && (
+        <div className="bg-white border border-[#79CDD0] rounded-xl p-4 text-xs flex items-center justify-between shadow-xs">
+          <span className="font-bold text-[#0E6B6E] flex items-center gap-1.5">
+            <CheckCircle2 className="w-4 h-4" />
+            Hasil Import Excel: {importSummary.created} baru, {importSummary.updated} diperbarui,{' '}
+            {importSummary.skipped} dilewati (dari {importSummary.total} baris)
+          </span>
+          <button
+            type="button"
+            onClick={() => setImportSummary(null)}
+            className="text-[#64748B] hover:text-[#263238] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
       {/* Account Status Summary Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div
           onClick={() => setStatusFilter('semua')}
           className={`p-3.5 rounded-xl border cursor-pointer transition bg-white border-[#E5E7EB] ${
@@ -765,25 +931,38 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
         </div>
 
         <div
-          onClick={() => setStatusFilter('belum_diaktifkan')}
+          onClick={() => setStatusFilter('belum_aktif')}
           className={`p-3.5 rounded-xl border cursor-pointer transition bg-[#FFF4E5] border-[#FCB040]/60 ${
-            statusFilter === 'belum_diaktifkan' ? 'ring-2 ring-[#FCB040]' : ''
+            statusFilter === 'belum_aktif' ? 'ring-2 ring-[#FCB040]' : ''
           }`}
         >
-          <div className="text-xs font-bold text-[#9A5B00]">Belum Diaktifkan</div>
-          <div className="text-2xl font-black mt-1 text-[#263238]">{stats.belumDiaktifkan}</div>
+          <div className="text-xs font-bold text-[#9A5B00]">Belum Aktif</div>
+          <div className="text-2xl font-black mt-1 text-[#263238]">{stats.belumAktif}</div>
           <div className="text-[10px] text-[#9A5B00]">Wajib ganti sandi awal</div>
         </div>
 
         <div
-          onClick={() => setStatusFilter('over_7_days')}
-          className={`p-3.5 rounded-xl border cursor-pointer transition bg-[#FFF0EE] border-[#F26657]/50 ${
-            statusFilter === 'over_7_days' ? 'ring-2 ring-[#F26657]' : ''
+          onClick={() => setStatusFilter('perlu_nik')}
+          className={`p-3.5 rounded-xl border cursor-pointer transition bg-[#EEF2FF] border-[#818CF8]/60 ${
+            statusFilter === 'perlu_nik' ? 'ring-2 ring-[#6366F1]' : ''
           }`}
         >
-          <div className="text-xs font-bold text-[#B92B1C]">&gt; 7 Hari Belum Ganti</div>
-          <div className="text-2xl font-black mt-1 text-[#B92B1C]">{stats.over7Days}</div>
-          <div className="text-[10px] text-[#B92B1C]">Otomatis terkunci saat login</div>
+          <div className="text-xs font-bold text-[#3730A3]">[VERIFIKASI] NIK</div>
+          <div className="text-2xl font-black mt-1 text-[#3730A3]">{stats.perluNik}</div>
+          <div className="text-[10px] text-[#3730A3]">NIK login belum diisi</div>
+        </div>
+
+        <div
+          onClick={() => setStatusFilter('expired_aktivasi')}
+          className={`p-3.5 rounded-xl border cursor-pointer transition bg-[#FFF0EE] border-[#F26657]/50 ${
+            statusFilter === 'expired_aktivasi' ? 'ring-2 ring-[#F26657]' : ''
+          }`}
+        >
+          <div className="text-xs font-bold text-[#B92B1C]">
+            &gt; {policy.activation_window_days} Hari Belum Ganti
+          </div>
+          <div className="text-2xl font-black mt-1 text-[#B92B1C]">{stats.expiredAktivasi}</div>
+          <div className="text-[10px] text-[#B92B1C]">Wajib reset oleh Admin</div>
         </div>
 
         <div
@@ -794,7 +973,7 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
         >
           <div className="text-xs font-bold text-[#475569]">Terkunci / Nonaktif</div>
           <div className="text-2xl font-black mt-1 text-[#263238]">{stats.terkunciNonaktif}</div>
-          <div className="text-[10px] text-[#64748B]">Perlu dibuka / diaktifkan Admin</div>
+          <div className="text-[10px] text-[#64748B]">Perlu dibuka / diaktifkan</div>
         </div>
       </div>
 
@@ -823,7 +1002,7 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
             type="text"
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
-            placeholder="Cari nama atau NIK..."
+            placeholder="Cari nama, NIK, atau NIP..."
             className="w-full md:w-56 px-3 py-1.5 rounded-xl border border-[#CBD5E1] text-xs focus:outline-none focus:border-[#0E6B6E]"
           />
           <span className="text-[#64748B] whitespace-nowrap">
@@ -836,18 +1015,16 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
         {filtered.map((off) => {
           const effectiveStatus = getEffectiveStatus(off);
-          const role: UserRole = off.role || 'petugas';
-          const over7Days = isInitialPasswordOver7Days(
-            off.mustChangePassword,
-            off.initialPasswordSetAt
-          );
+          const roles = normalizeUserRoles(off);
+          const expired = isActivationWindowExpired(off, policy);
           const cleanNik = normalizeNik(off.nik);
+          const needsNik = Boolean(off.needsNikVerification || !cleanNik);
 
           const statusBadge =
             effectiveStatus === 'aktif'
               ? { label: 'Aktif', cls: 'bg-[#F2F7E8] text-[#4A5D0E] border-[#A2C02F]' }
-              : effectiveStatus === 'belum_diaktifkan'
-              ? { label: 'Belum diaktifkan', cls: 'bg-[#FFF4E5] text-[#9A5B00] border-[#FCB040]' }
+              : isUnactivatedAccountStatus(effectiveStatus)
+              ? { label: 'Belum Aktif', cls: 'bg-[#FFF4E5] text-[#9A5B00] border-[#FCB040]' }
               : effectiveStatus === 'terkunci'
               ? { label: 'Terkunci', cls: 'bg-[#FFF0EE] text-[#B92B1C] border-[#F26657]' }
               : { label: 'Nonaktif', cls: 'bg-slate-100 text-slate-600 border-slate-300' };
@@ -858,8 +1035,10 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
               className={`bg-white rounded-xl p-4 border shadow-[0_2px_10px_-2px_rgba(38,50,56,0.06)] transition space-y-3 ${
                 effectiveStatus === 'nonaktif'
                   ? 'border-slate-300 opacity-80'
-                  : over7Days || effectiveStatus === 'terkunci'
+                  : expired || effectiveStatus === 'terkunci'
                   ? 'border-[#F26657]/70'
+                  : needsNik
+                  ? 'border-[#818CF8]/70'
                   : 'border-[#E5E7EB] hover:border-[#79CDD0]'
               }`}
             >
@@ -874,11 +1053,17 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#F5F7F9] text-[#263238] border border-[#E5E7EB]">
                         {off.pleton}
                       </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${ROLE_BADGE_CLASS[role]}`}
-                      >
-                        {ROLE_LABELS[role]}
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#F8FAFC] text-[#475569] border border-[#CBD5E1]">
+                        {off.jenis_penugasan || 'Tetap'}
                       </span>
+                      {roles.map((r) => (
+                        <span
+                          key={r}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${ROLE_BADGE_CLASS[r]}`}
+                        >
+                          {ROLE_LABELS[r]}
+                        </span>
+                      ))}
                     </div>
                   </div>
                 </div>
@@ -888,15 +1073,15 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
                     type="button"
                     onClick={() => handleOpenEdit(off)}
                     className="p-1.5 rounded-lg text-[#64748B] hover:text-[#9A5B00] hover:bg-[#FFF4E5] transition cursor-pointer"
-                    title="Edit Personel & Peran"
+                    title="Edit Personel, NIK & Multi-Peran"
                   >
                     <Edit2 className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleDelete(off)}
+                    onClick={() => handleDeactivate(off)}
                     className="p-1.5 rounded-lg text-[#64748B] hover:text-[#B92B1C] hover:bg-[#FFF0EE] transition cursor-pointer"
-                    title="Hapus Personel"
+                    title="Nonaktifkan Akun"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -908,7 +1093,10 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-mono text-[#263238] font-semibold">
                     <IdCard className="w-3.5 h-3.5 text-[#0E6B6E]" />
-                    <span>NIK: {cleanNik || 'Belum diisi'}</span>
+                    <span>
+                      NIK: {cleanNik || 'Belum diisi'}
+                      {off.nip_laporan ? ` (NIP: ${off.nip_laporan})` : ''}
+                    </span>
                   </div>
                   <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${statusBadge.cls}`}>
                     {statusBadge.label}
@@ -917,7 +1105,7 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
 
                 <div className="flex items-center gap-1.5 text-[#64748B]">
                   <Briefcase className="w-3.5 h-3.5" />
-                  <span className="truncate">{off.jabatan || 'Patrol Officer'}</span>
+                  <span className="truncate">{off.jabatan || 'WILDLIFE HAZARD OFFICER'}</span>
                 </div>
 
                 <div className="flex items-center gap-1.5 text-[#64748B] text-[10px]">
@@ -925,16 +1113,18 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
                   <span>Terakhir login: {formatLoginTime(off.lastLoginAt)}</span>
                 </div>
 
-                {over7Days && (
+                {expired && (
                   <div className="flex items-center gap-1.5 text-[#B92B1C] font-bold text-[10px] pt-0.5">
                     <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
-                    <span>Melewati batas 7 hari ganti sandi awal</span>
+                    <span>
+                      Melewati batas {policy.activation_window_days} hari ganti sandi awal
+                    </span>
                   </div>
                 )}
-                {!off.uid && (
-                  <div className="flex items-center gap-1.5 text-[#9A5B00] font-semibold text-[10px]">
+                {needsNik && (
+                  <div className="flex items-center gap-1.5 text-[#3730A3] font-semibold text-[10px]">
                     <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
-                    <span>Akun login NIK belum diaktivasi — klik Edit lalu Simpan</span>
+                    <span>[VERIFIKASI] NIK login belum diisi — klik Edit untuk mengaktifkan login</span>
                   </div>
                 )}
               </div>
@@ -944,7 +1134,8 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
                 <button
                   type="button"
                   onClick={() => handleResetPassword(off)}
-                  className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#FFF4E5] hover:border-[#FCB040] text-[#263238] text-[11px] font-semibold flex items-center justify-center gap-1 transition cursor-pointer"
+                  disabled={needsNik}
+                  className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#FFF4E5] hover:border-[#FCB040] disabled:opacity-50 text-[#263238] text-[11px] font-semibold flex items-center justify-center gap-1 transition cursor-pointer"
                 >
                   <KeyRound className="w-3.5 h-3.5 text-[#9A5B00]" />
                   <span>Reset Sandi</span>
@@ -991,12 +1182,12 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
       {/* Add / Edit Personnel Modal */}
       {isModalOpen && editingOfficer && (
         <div className="fixed inset-0 z-50 bg-[#263238]/40 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
-          <div className="bg-white rounded-2xl w-full max-w-md shadow-2xl border border-[#E5E7EB] overflow-hidden flex flex-col">
+          <div className="bg-white rounded-2xl w-full max-w-lg shadow-2xl border border-[#E5E7EB] overflow-hidden flex flex-col max-h-[92vh]">
             <div className="bg-[#E8F7F7] text-[#263238] px-5 py-4 flex items-center justify-between border-b-2 border-[#79CDD0]">
               <div className="flex items-center gap-2">
                 <UserCheck className="w-5 h-5 text-[#0E6B6E]" />
                 <h3 className="font-bold text-sm">
-                  {editingOfficer.id ? 'Edit Personel & Hak Akses' : 'Tambah Personel & Buat Akun NIK'}
+                  {editingOfficer.id ? 'Edit Personel, NIK & Multi-Peran' : 'Tambah Personel & Buat Akun NIK'}
                 </h3>
               </div>
               <button
@@ -1008,7 +1199,7 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="p-5 space-y-3.5 text-xs">
+            <form onSubmit={handleSubmit} className="p-5 space-y-3.5 text-xs overflow-y-auto">
               {formError && (
                 <div className="p-3 rounded-xl bg-[#FFF0EE] border border-[#F26657] text-[#B92B1C] font-semibold flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
@@ -1018,38 +1209,48 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
 
               <div>
                 <label className="font-bold text-[#263238] block mb-1">
-                  NIK Karyawan (Username Login &amp; Password Awal) *
+                  NIK Karyawan (Username Login &amp; Password Awal)
                 </label>
                 <input
                   type="text"
-                  required
-                  disabled={Boolean(editingOfficer.uid)}
-                  placeholder="Contoh: 19950101001"
+                  placeholder="Contoh: 20243777 (kosongkan jika masih [VERIFIKASI])"
                   value={editingOfficer.nik || ''}
                   onChange={(e) =>
                     setEditingOfficer({ ...editingOfficer, nik: e.target.value })
                   }
-                  className="w-full border border-[#E5E7EB] rounded-xl p-2.5 font-mono font-bold text-[#263238] disabled:bg-slate-100 focus:outline-none focus:border-[#0E6B6E]"
+                  className="w-full border border-[#E5E7EB] rounded-xl p-2.5 font-mono font-bold text-[#263238] focus:outline-none focus:border-[#0E6B6E]"
                 />
-                {!editingOfficer.uid && (
-                  <p className="text-[10px] text-[#64748B] mt-1">
-                    Akun login otomatis dibuat dengan Username = NIK &amp; Password Awal = NIK (status Belum diaktifkan).
-                  </p>
-                )}
+                <p className="text-[10px] text-[#64748B] mt-1">
+                  Jika NIK baru diisi pada akun yang belum memiliki password, kata sandi awal otomatis disetel = NIK (wajib ganti saat login pertama).
+                </p>
               </div>
 
-              <div>
-                <label className="font-bold text-[#263238] block mb-1">Nama Lengkap *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Contoh: Bambang Sutedjo"
-                  value={editingOfficer.nama}
-                  onChange={(e) =>
-                    setEditingOfficer({ ...editingOfficer, nama: e.target.value })
-                  }
-                  className="w-full border border-[#E5E7EB] rounded-xl p-2.5 font-semibold text-[#263238] focus:outline-none focus:border-[#0E6B6E]"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-bold text-[#263238] block mb-1">Nama Lengkap *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Contoh: RIO WIJAYANTO"
+                    value={editingOfficer.nama}
+                    onChange={(e) =>
+                      setEditingOfficer({ ...editingOfficer, nama: e.target.value })
+                    }
+                    className="w-full border border-[#E5E7EB] rounded-xl p-2.5 font-semibold text-[#263238] focus:outline-none focus:border-[#0E6B6E]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#263238] block mb-1">NIP Laporan (Opsional)</label>
+                  <input
+                    type="text"
+                    placeholder="Contoh: 20242233"
+                    value={editingOfficer.nip_laporan || ''}
+                    onChange={(e) =>
+                      setEditingOfficer({ ...editingOfficer, nip_laporan: e.target.value })
+                    }
+                    className="w-full border border-[#E5E7EB] rounded-xl p-2.5 font-mono text-[#263238] focus:outline-none focus:border-[#0E6B6E]"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1071,21 +1272,49 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="font-bold text-[#263238] block mb-1">Peran Sistem *</label>
+                  <label className="font-bold text-[#263238] block mb-1">Jenis Penugasan *</label>
                   <select
-                    value={editingOfficer.role || 'petugas'}
+                    value={editingOfficer.jenis_penugasan || 'Tetap'}
                     onChange={(e) =>
                       setEditingOfficer({
                         ...editingOfficer,
-                        role: e.target.value as UserRole,
+                        jenis_penugasan: e.target.value as JenisPenugasanType,
                       })
                     }
                     className="w-full border border-[#E5E7EB] rounded-xl p-2.5 font-semibold bg-white text-[#263238] focus:outline-none focus:border-[#0E6B6E]"
                   >
-                    <option value="petugas">Petugas</option>
-                    <option value="supervisor">Supervisor</option>
-                    <option value="admin">Administrator</option>
+                    <option value="Tetap">Tetap (Sesuai Pleton)</option>
+                    <option value="Dinamis">Dinamis (Fleksibel)</option>
                   </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="font-bold text-[#263238] block mb-1.5">
+                  Peran Sistem (Multi-Peran) *
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {ALL_ROLE_OPTIONS.map((r) => {
+                    const checked = normalizeUserRoles(editingOfficer).includes(r);
+                    return (
+                      <label
+                        key={r}
+                        className={`flex items-center gap-2 p-2.5 rounded-xl border cursor-pointer transition ${
+                          checked
+                            ? 'bg-[#E8F7F7] border-[#0E6B6E] text-[#0E6B6E] font-bold'
+                            : 'bg-white border-[#E5E7EB] text-[#64748B]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleEditingRole(r)}
+                          className="accent-[#0E6B6E]"
+                        />
+                        <span>{ROLE_LABELS[r]}</span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1093,7 +1322,7 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
                 <label className="font-bold text-[#263238] block mb-1">Jabatan Operasional</label>
                 <input
                   type="text"
-                  placeholder="Contoh: Team Leader, Wildlife Operator, Patrol Officer"
+                  placeholder="Contoh: WILDLIFE HAZARD OFFICER"
                   value={editingOfficer.jabatan || ''}
                   onChange={(e) =>
                     setEditingOfficer({ ...editingOfficer, jabatan: e.target.value })
@@ -1124,22 +1353,22 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
         </div>
       )}
 
-      {/* One-Time Password Display Modal */}
-      {tempPasswordModal && (
+      {/* Result Info Modal after New Provision / Reset Password */}
+      {resetResultModal && (
         <div className="fixed inset-0 z-50 bg-[#263238]/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl w-full max-w-md shadow-2xl border border-[#E5E7EB] overflow-hidden">
             <div className="bg-[#FFF4E5] px-5 py-4 border-b border-[#FCB040] flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <KeyRound className="w-5 h-5 text-[#9A5B00]" />
                 <h3 className="font-bold text-sm text-[#263238]">
-                  {tempPasswordModal.isInitialNik
+                  {resetResultModal.isNew
                     ? 'Akun Personel Berhasil Dibuat'
-                    : 'Reset Kata Sandi Personel'}
+                    : 'Kata Sandi Personel Direset'}
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setTempPasswordModal(null)}
+                onClick={() => setResetResultModal(null)}
                 className="text-[#64748B] hover:text-[#263238] cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -1148,47 +1377,35 @@ export const OfficersView: React.FC<OfficersViewProps> = ({
 
             <div className="p-5 space-y-3 text-xs">
               <div className="text-[#263238]">
-                Personel: <b>{tempPasswordModal.officerName}</b> (NIK:{' '}
-                <code className="font-mono font-bold">{tempPasswordModal.nik}</code>)
+                Personel: <b>{resetResultModal.officerName}</b> (NIK:{' '}
+                <code className="font-mono font-bold">{resetResultModal.nik}</code>)
               </div>
 
-              <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-[10px] font-bold uppercase text-[#64748B]">
-                    {tempPasswordModal.isInitialNik
-                      ? 'Password Awal (Hanya Ditampilkan Sekali)'
-                      : 'Kata Sandi Sementara Acak (Ditampilkan Sekali)'}
-                  </div>
-                  <div className="text-base font-mono font-black text-[#0E6B6E] mt-0.5 select-all">
-                    {tempPasswordModal.password}
-                  </div>
+              <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1]">
+                <div className="text-[10px] font-bold uppercase text-[#64748B]">
+                  Password Awal Saat Login Pertama
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleCopyTempPwd(tempPasswordModal.password)}
-                  className="px-3 py-2 rounded-lg bg-[#E8F7F7] hover:bg-[#D5EFF0] text-[#0E6B6E] font-bold flex items-center gap-1 cursor-pointer"
-                >
-                  {copiedPwd ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                  <span>{copiedPwd ? 'Disalin' : 'Salin'}</span>
-                </button>
+                <div className="text-sm font-bold text-[#0E6B6E] mt-1">
+                  Sama dengan NIK karyawan (wajib langsung diganti saat login pertama)
+                </div>
               </div>
 
-              {tempPasswordModal.note && (
-                <p className="text-[11px] text-[#64748B] leading-relaxed bg-[#F5F7F9] p-3 rounded-xl border border-[#E5E7EB]">
-                  {tempPasswordModal.note}
-                </p>
-              )}
+              <p className="text-[11px] text-[#64748B] leading-relaxed bg-[#F5F7F9] p-3 rounded-xl border border-[#E5E7EB]">
+                {resetResultModal.note}
+              </p>
 
               <button
                 type="button"
-                onClick={() => setTempPasswordModal(null)}
+                onClick={() => setResetResultModal(null)}
                 className="w-full py-2.5 rounded-xl bg-[#0E6B6E] hover:bg-[#0A5457] text-white font-bold cursor-pointer"
               >
-                Saya Sudah Mencatat, Tutup
+                Tutup
               </button>
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

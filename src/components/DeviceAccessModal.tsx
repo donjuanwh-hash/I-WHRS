@@ -17,7 +17,7 @@ import {
   Users,
   CheckCircle2,
 } from 'lucide-react';
-import { getAuthFetchHeaders } from '../firebase/config';
+import { authFetch } from '../firebase/config';
 
 interface DeviceAccessModalProps {
   isOpen: boolean;
@@ -78,8 +78,7 @@ export const DeviceAccessModal: React.FC<DeviceAccessModalProps> = ({
       setPublicLinkStatus('checking');
       (async () => {
         try {
-          const headers = await getAuthFetchHeaders();
-          const r = await fetch(`/api/public-url-status?url=${encodeURIComponent(publicUrl)}`, { headers });
+          const r = await authFetch(`/api/public-url-status?url=${encodeURIComponent(publicUrl)}`, { method: 'GET' });
           const data = await r.json();
           if (data?.reachable) {
             setPublicLinkStatus('ok');

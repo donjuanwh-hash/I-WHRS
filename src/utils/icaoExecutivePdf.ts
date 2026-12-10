@@ -19,6 +19,7 @@ import {
   calculateRiskScore,
   getRiskLevelInfo,
 } from './calculations';
+import { preloadWildlifeLogoDataUrl } from './wildlifeLogo';
 
 export interface IcaoExecutiveConfig {
   activeMonth: string;
@@ -47,10 +48,11 @@ export function getMonthYearLabel(activeMonth: string): string {
  * Generate and download an ICAO Annex 14 / Doc 9137 compliant Executive Summary PDF.
  * Comprehensive 5-Page Aerodrome Safety Document for Executive Management, DGCA Indonesia & ICAO.
  */
-export function generateIcaoExecutivePdf(
+export async function generateIcaoExecutivePdf(
   appState: AppState,
   config: IcaoExecutiveConfig
-): { filename: string; doc: jsPDF } {
+): Promise<{ filename: string; doc: jsPDF }> {
+  const logoDataUrl = await preloadWildlifeLogoDataUrl();
   const activeMonth = config.activeMonth || new Date().toISOString().slice(0, 7);
   const monthYearLabel = getMonthYearLabel(activeMonth);
   const movements = config.estimatedMovements && config.estimatedMovements > 0 ? config.estimatedMovements : 30000;
@@ -189,23 +191,35 @@ export function generateIcaoExecutivePdf(
     doc.setFillColor(245, 158, 11); // Amber
     doc.rect(margin, 28, contentWidth, 1.5, 'F');
 
+    // Wildlife logo card on left of header banner
+    const textX = logoDataUrl ? margin + 21.5 : margin + 4;
+    if (logoDataUrl) {
+      doc.setFillColor(255, 255, 255);
+      doc.roundedRect(margin + 2.5, 9.5, 17, 17, 1.5, 1.5, 'F');
+      try {
+        doc.addImage(logoDataUrl, 'JPEG', margin + 3, 10, 16, 16);
+      } catch {
+        // Ignore image decoding issue and keep text aligned cleanly
+      }
+    }
+
     // Header text
     doc.setTextColor(255, 255, 255);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
-    doc.text('PT ANGKASA PURA INDONESIA - BANDARA INTERNASIONAL SOEKARNO-HATTA (CGK / WIII)', margin + 4, 14);
+    doc.setFontSize(logoDataUrl ? 9 : 10);
+    doc.text('PT ANGKASA PURA INDONESIA - SOEKARNO-HATTA (CGK / WIII)', textX, 14);
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.2);
+    doc.setFontSize(7.1);
     doc.setTextColor(203, 213, 225);
     doc.text(
-      'DIVISI AIRPORT RESCUE & FIRE FIGHTING (ARFF) - UNIT WILDLIFE HAZARD MANAGEMENT (WHMU)',
-      margin + 4,
+      'DIVISI ARFF — UNIT WILDLIFE HAZARD MANAGEMENT (WHMU)',
+      textX,
       19
     );
     doc.text(
-      'ICAO DOC 9137 PART 3 (WILDLIFE HAZARD MANAGEMENT) & ANNEX 14 VOL. 1 §9.4 COMPLIANCE REPORT',
-      margin + 4,
+      'ICAO DOC 9137 PART 3 & ANNEX 14 VOL. 1 §9.4 COMPLIANCE REPORT',
+      textX,
       24
     );
 

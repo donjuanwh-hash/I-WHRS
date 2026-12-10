@@ -9,26 +9,23 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import {
-  EmailAuthProvider,
-  reauthenticateWithCredential,
-  updatePassword,
-} from 'firebase/auth';
-import { auth } from '../firebase/config';
-import {
-  activateSelfAccountAfterPasswordChange,
+  DEFAULT_AUTH_POLICY,
+  changePasswordOnServer,
   maskNik,
   validateStrongPassword,
 } from '../firebase/authAccountService';
-import { UserAccountProfile } from '../types';
+import { AuthPolicySettings, UserAccountProfile } from '../types';
 
 interface ForcePasswordChangeViewProps {
   profile: UserAccountProfile;
-  onPasswordChanged: (updatedProfile: UserAccountProfile) => void;
+  policy?: AuthPolicySettings;
+  onPasswordChanged: (updatedProfile: UserAccountProfile, policy?: AuthPolicySettings) => void;
   onLogout: () => void;
 }
 
 export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = ({
   profile,
+  policy,
   onPasswordChanged,
   onLogout,
 }) => {
@@ -41,11 +38,23 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const minLength = Math.max(
+    10,
+    Number(policy?.min_password_length || DEFAULT_AUTH_POLICY.min_password_length)
+  );
+
   const validation = useMemo(
-    () => validateStrongPassword(newPassword, profile.nik),
-    [newPassword, profile.nik]
+    () =>
+      validateStrongPassword(newPassword, {
+        nik: profile.nik,
+        username: profile.username,
+        nama: profile.nama,
+        minLength,
+      }),
+    [newPassword, profile.nik, profile.username, profile.nama, minLength]
   );
   const matchesConfirm = newPassword.length > 0 && newPassword === confirmPassword;
+  const differsFromCurrent = newPassword.length > 0 && newPassword !== currentPassword;
 
   const strengthColor =
     validation.strengthScore >= 4
@@ -64,6 +73,10 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
       setErrorMsg('Masukkan kata sandi saat ini (password awal / sementara).');
       return;
     }
+    if (!differsFromCurrent) {
+      setErrorMsg('Kata sandi baru tidak boleh sama dengan kata sandi sebelumnya.');
+      return;
+    }
     if (!validation.valid) {
       setErrorMsg(validation.errors[0] || 'Kata sandi baru belum memenuhi ketentuan keamanan.');
       return;
@@ -73,35 +86,18 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
       return;
     }
 
-    const user = auth.currentUser;
-    if (!user || !user.email) {
-      setErrorMsg('Sesi autentikasi tidak ditemukan. Silakan masuk ulang.');
-      return;
-    }
-
     setIsSubmitting(true);
     try {
-      const cred = EmailAuthProvider.credential(user.email, currentPassword);
-      await reauthenticateWithCredential(user, cred);
-      await updatePassword(user, newPassword);
-      const updated = await activateSelfAccountAfterPasswordChange(user.uid);
-      onPasswordChanged(
-        updated || {
-          ...profile,
-          accountStatus: 'aktif',
-          mustChangePassword: false,
-          passwordChangedAt: new Date().toISOString(),
-        }
-      );
-    } catch (err: any) {
-      const code = err?.code || '';
-      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
-        setErrorMsg('Kata sandi saat ini tidak sesuai.');
-      } else if (code === 'auth/weak-password') {
-        setErrorMsg('Kata sandi baru terlalu lemah.');
-      } else {
-        setErrorMsg(err?.message || 'Gagal memperbarui kata sandi. Coba lagi.');
+      const result = await changePasswordOnServer(currentPassword, newPassword);
+      if (!result.ok || !result.user) {
+        setErrorMsg(
+          result.details?.length ? result.details[0] : result.error || 'Gagal memperbarui kata sandi.'
+        );
+        return;
       }
+      onPasswordChanged(result.user, result.policy);
+    } catch {
+      setErrorMsg('Gagal menghubungi server. Coba lagi.');
     } finally {
       setIsSubmitting(false);
     }
@@ -156,7 +152,7 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
                   id="pwd-current"
                   type={showCurrent ? 'text' : 'password'}
                   autoComplete="current-password"
-                  placeholder="NIK atau kata sandi sementara"
+                  placeholder="Kata sandi awal / sementara"
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
                   disabled={isSubmitting}
@@ -186,7 +182,7 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
                   id="pwd-new"
                   type={showNew ? 'text' : 'password'}
                   autoComplete="new-password"
-                  placeholder="Minimal 8 karakter"
+                  placeholder={`Minimal ${minLength} karakter`}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   disabled={isSubmitting}
@@ -203,7 +199,6 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
                 </button>
               </div>
 
-              {/* Strength Bar */}
               {newPassword.length > 0 && (
                 <div className="mt-2">
                   <div className="flex items-center justify-between text-xs mb-1">
@@ -253,30 +248,40 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
             {/* Live Requirements Checklist */}
             <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#E5E7EB] space-y-1.5 text-xs">
               <div className="flex items-center gap-2">
-                {newPassword.length >= 8 ? (
+                {newPassword.length >= minLength ? (
                   <CheckCircle2 className="w-4 h-4 text-[#2E7D32] flex-shrink-0" />
                 ) : (
                   <XCircle className="w-4 h-4 text-[#94A3B8] flex-shrink-0" />
                 )}
-                <span>Minimal 8 karakter</span>
+                <span>Minimal {minLength} karakter</span>
               </div>
               <div className="flex items-center gap-2">
                 {newPassword.length > 0 &&
-                !validation.errors.some((err) => err.includes('NIK')) ? (
+                !validation.errors.some(
+                  (err) => err.includes('NIK') || err.includes('nama') || err.includes('username')
+                ) ? (
                   <CheckCircle2 className="w-4 h-4 text-[#2E7D32] flex-shrink-0" />
                 ) : (
                   <XCircle className="w-4 h-4 text-[#94A3B8] flex-shrink-0" />
                 )}
-                <span>Tidak sama dengan atau mengandung NIK</span>
+                <span>Tidak sama dengan/mengandung NIK, username, atau nama</span>
               </div>
               <div className="flex items-center gap-2">
-                {newPassword.length >= 8 &&
+                {newPassword.length >= minLength &&
                 !validation.errors.some((err) => err.includes('urutan') || err.includes('umum')) ? (
                   <CheckCircle2 className="w-4 h-4 text-[#2E7D32] flex-shrink-0" />
                 ) : (
                   <XCircle className="w-4 h-4 text-[#94A3B8] flex-shrink-0" />
                 )}
                 <span>Bukan pola urutan sederhana / kata sandi umum</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {differsFromCurrent ? (
+                  <CheckCircle2 className="w-4 h-4 text-[#2E7D32] flex-shrink-0" />
+                ) : (
+                  <XCircle className="w-4 h-4 text-[#94A3B8] flex-shrink-0" />
+                )}
+                <span>Berbeda dari kata sandi sebelumnya</span>
               </div>
               <div className="flex items-center gap-2">
                 {matchesConfirm ? (
@@ -290,7 +295,13 @@ export const ForcePasswordChangeView: React.FC<ForcePasswordChangeViewProps> = (
 
             <button
               type="submit"
-              disabled={isSubmitting || !validation.valid || !matchesConfirm || !currentPassword}
+              disabled={
+                isSubmitting ||
+                !validation.valid ||
+                !matchesConfirm ||
+                !differsFromCurrent ||
+                !currentPassword
+              }
               className="w-full min-h-[48px] bg-[#0E6B6E] hover:bg-[#0A5457] disabled:opacity-50 text-white font-bold text-base rounded-xl shadow-sm transition cursor-pointer"
             >
               {isSubmitting ? 'Menyimpan Kata Sandi...' : 'Simpan Kata Sandi & Aktifkan Akun'}

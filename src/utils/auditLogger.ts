@@ -1,6 +1,6 @@
 import { AuditActionType, AuditLogEntry, AppState } from '../types';
 import { saveAuditLogToCloud, fetchAuditLogsFromCloud } from '../firebase/firestoreService';
-import { getAuthFetchHeaders } from '../firebase/config';
+import { auth, authFetch } from '../firebase/config';
 
 const LOCAL_STORAGE_KEY = 'cgk_wildlife_audit_logs_v1';
 
@@ -46,7 +46,6 @@ export function getLocalAuditLogs(): AuditLogEntry[] {
  */
 function saveLocalAuditLogs(logs: AuditLogEntry[]) {
   try {
-    // Keep max 500 recent logs locally to avoid storage bloat
     const trimmed = logs.slice(0, 500);
     localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(trimmed));
   } catch (err) {
@@ -81,7 +80,7 @@ export async function recordAuditAction(
     userName: currentUser?.displayName || (currentUser?.email ? currentUser.email.split('@')[0] : 'Personel WHU'),
     actorUid: currentUser?.uid || undefined,
     deviceInfo,
-    syncStatus: 'synced',
+    syncStatus: auth.currentUser ? 'synced' : 'local',
   };
 
   // 1. Save to local storage
@@ -89,10 +88,12 @@ export async function recordAuditAction(
   const updatedLogs = [entry, ...currentLogs];
   saveLocalAuditLogs(updatedLogs);
 
-  // 2. Push to Firestore asynchronously
-  saveAuditLogToCloud(entry).catch((err) => {
-    console.warn('Could not sync audit log to cloud immediately, kept in local audit trail:', err);
-  });
+  // 2. Push to Firestore only if Firebase client session is authenticated
+  if (auth.currentUser) {
+    saveAuditLogToCloud(entry).catch((err) => {
+      console.warn('Could not sync audit log to cloud immediately, kept in local audit trail:', err);
+    });
+  }
 
   return entry;
 }
@@ -104,7 +105,6 @@ export function generateBaselineAuditLogsFromState(appState: AppState): AuditLog
   const baseline: AuditLogEntry[] = [];
   const deviceInfo = 'CGK Airside System (Database Init)';
 
-  // Helper to add baseline
   const add = (
     module: string,
     id: string,
@@ -195,22 +195,20 @@ export function generateBaselineAuditLogsFromState(appState: AppState): AuditLog
 
 export async function fetchServerSecurityAuditLogs(): Promise<AuditLogEntry[]> {
   try {
-    const headers = await getAuthFetchHeaders();
-    if (!headers.Authorization) return [];
-    const resp = await fetch('/api/auth/security-events', { headers });
+    const resp = await authFetch('/api/audit-logs?limit=300', { method: 'GET' });
     if (!resp.ok) return [];
     const data = await resp.json().catch(() => null);
-    if (!data?.ok || !Array.isArray(data.events)) return [];
-    return data.events.map((ev: any) => ({
+    if (!data?.ok || !Array.isArray(data.logs)) return [];
+    return data.logs.map((ev: any) => ({
       id: ev.id,
-      timestamp: ev.timestamp,
-      action: ev.action as AuditActionType,
-      module: 'security',
-      recordId: ev.nikMasked || '••••',
-      recordSummary: ev.detail || ev.action,
-      userEmail: 'security@whu.internal',
-      userName: `Akun ${ev.nikMasked || '••••'}`,
-      deviceInfo: ev.ip ? `IP: ${ev.ip}` : 'Server Guard',
+      timestamp: ev.timestamp_iso || ev.waktu_wib,
+      action: ev.aksi as AuditActionType,
+      module: ev.modul || 'security',
+      recordId: ev.record_id || ev.nik_masked || '••••',
+      recordSummary: ev.detail || ev.aksi,
+      userEmail: ev.nik_masked ? `NIK ${ev.nik_masked}` : 'system@whu.internal',
+      userName: ev.nama || (ev.nik_masked ? `Akun ${ev.nik_masked}` : 'Sistem Server'),
+      deviceInfo: ev.ip_address ? `WIB: ${ev.waktu_wib || '-'} | IP: ${ev.ip_address}` : `WIB: ${ev.waktu_wib || '-'}`,
       syncStatus: 'synced' as const,
     }));
   } catch {
@@ -219,7 +217,7 @@ export async function fetchServerSecurityAuditLogs(): Promise<AuditLogEntry[]> {
 }
 
 /**
- * Fetch and merge audit logs from Firestore and LocalStorage
+ * Fetch and merge audit logs from immutable Server SQLite, Firestore, and LocalStorage
  */
 export async function getAllAuditLogs(
   appState?: AppState,
@@ -231,20 +229,18 @@ export async function getAllAuditLogs(
 
   try {
     const [cloudRes, secRes] = await Promise.all([
-      fetchAuditLogsFromCloud(),
+      auth.currentUser ? fetchAuditLogsFromCloud() : Promise.resolve([]),
       includeSecurityEvents ? fetchServerSecurityAuditLogs() : Promise.resolve([]),
     ]);
     cloudLogs = cloudRes;
     serverSecLogs = secRes;
   } catch (err) {
-    console.warn('Could not retrieve cloud audit logs:', err);
+    console.warn('Could not retrieve audit logs:', err);
   }
 
-  // Merge map by ID
   const map = new Map<string, AuditLogEntry>();
 
-  // Add baseline if total records are small (e.g. fresh environment)
-  if (appState && cloudLogs.length === 0 && localLogs.length === 0) {
+  if (appState && cloudLogs.length === 0 && localLogs.length === 0 && serverSecLogs.length === 0) {
     const baselines = generateBaselineAuditLogsFromState(appState);
     baselines.forEach((b) => map.set(b.id, b));
   }

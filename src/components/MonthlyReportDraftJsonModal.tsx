@@ -30,6 +30,7 @@ import {
   copyMonthlyReportJsonToClipboard,
 } from '../utils/monthlyReportDraftGenerator';
 import { printHtmlDocument } from '../utils/pageExportHandler';
+import { getWildlifeLogoUrl } from '../utils/wildlifeLogo';
 
 interface MonthlyReportDraftJsonModalProps {
   isOpen: boolean;
@@ -102,11 +103,18 @@ export const MonthlyReportDraftJsonModal: React.FC<MonthlyReportDraftJsonModalPr
 
     const htmlBody = `
       <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 16px;">
-        <div style="display: flex; justify-content: space-between; align-items: flex-start;">
-          <div>
-            <h2 style="margin: 0; font-size: 16px; font-weight: 800; color: #0f172a;">${meta.judul}</h2>
-            <div style="font-size: 12px; font-weight: 700; color: #b45309; margin-top: 2px;">PERIODE ${meta.periode_bulan.toUpperCase()}</div>
-            <div style="font-size: 10px; color: #475569; margin-top: 4px;">${meta.instansi} — ${meta.bandar_udara}</div>
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <img
+              src="${getWildlifeLogoUrl()}"
+              alt="Logo WHMS Wildlife Hazard CGK"
+              style="width: 50px; height: 50px; object-fit: contain; border-radius: 6px; background: #ffffff; border: 1px solid #cbd5e1; padding: 2px; flex-shrink: 0;"
+            />
+            <div>
+              <h2 style="margin: 0; font-size: 16px; font-weight: 800; color: #0f172a;">${meta.judul}</h2>
+              <div style="font-size: 12px; font-weight: 700; color: #b45309; margin-top: 2px;">PERIODE ${meta.periode_bulan.toUpperCase()}</div>
+              <div style="font-size: 10px; color: #475569; margin-top: 4px;">${meta.instansi} — ${meta.bandar_udara}</div>
+            </div>
           </div>
           <div style="text-align: right; font-size: 9px; color: #64748b;">
             <div>Dokumen Standar JSON Word/PDF</div>

@@ -1,17 +1,23 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, ShieldCheck, AlertTriangle, UserCheck } from 'lucide-react';
-import { signInWithEmailAndPassword, signInWithPopup, signOut } from 'firebase/auth';
+import { Eye, EyeOff, Lock, AlertTriangle, UserCheck } from 'lucide-react';
+import { signInWithPopup, signOut } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase/config';
-import { nikToInternalEmail, normalizeNik } from '../firebase/authAccountService';
-import { ADMIN_EMAIL } from '../types';
+import {
+  loginWithGoogleOwnerToken,
+  loginWithNikAndPassword,
+  normalizeNik,
+} from '../firebase/authAccountService';
+import { ADMIN_EMAIL, AuthPolicySettings, UserAccountProfile } from '../types';
 
 interface LoginGateViewProps {
   externalError?: string | null;
+  onAuthenticated: (user: UserAccountProfile, policy?: AuthPolicySettings) => void;
   onLoginAuditEvent?: (info: { nik?: string; success: boolean; reason?: string; uid?: string }) => void;
 }
 
 export const LoginGateView: React.FC<LoginGateViewProps> = ({
   externalError,
+  onAuthenticated,
   onLoginAuditEvent,
 }) => {
   const [nik, setNik] = useState('');
@@ -38,70 +44,31 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
     setIsLockedMsg(false);
 
     try {
-      // 1. Pre-check lockout and device/IP rate limit on backend
-      const checkResp = await fetch('/api/auth/login-check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nik: cleanNik }),
-      });
-      const checkData = await checkResp.json().catch(() => ({}));
-
-      if (!checkResp.ok || !checkData.ok) {
-        setIsLockedMsg(Boolean(checkData.locked || checkResp.status === 423));
-        setErrorMsg(
-          checkData.error ||
-            'Terlalu banyak percobaan login gagal. Coba beberapa saat lagi atau hubungi Administrator.'
-        );
-        setIsSubmitting(false);
-        return;
-      }
-
-      // 2. Authenticate with Firebase Auth using internal NIK email
-      const email = nikToInternalEmail(cleanNik);
-      const cred = await signInWithEmailAndPassword(auth, email, password);
-      const token = await cred.user.getIdToken();
-
-      // 3. Report login success to reset rate-limit lockout window
-      await fetch('/api/auth/login-result', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ nik: cleanNik, success: true }),
-      }).catch(() => {});
-
-      onLoginAuditEvent?.({ nik: cleanNik, success: true, uid: cred.user.uid });
-    } catch (err: any) {
-      const code = err?.code || '';
-      if (code === 'auth/operation-not-allowed') {
-        setErrorMsg(
-          'Autentikasi NIK belum aktif pada proyek Firebase. Administrator harus mengaktifkan metode Email/Password di Firebase Console.'
-        );
-        setIsSubmitting(false);
-        return;
-      }
-
-      // Record failure on server & retrieve generic or lockout message
-      try {
-        const resResp = await fetch('/api/auth/login-result', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nik: cleanNik, success: false }),
-        });
-        const resData = await resResp.json().catch(() => ({}));
-        const locked = Boolean(resData.locked || resResp.status === 423);
+      const result = await loginWithNikAndPassword(cleanNik, password);
+      if (!result.ok || !result.user) {
+        const locked =
+          result.code === 'ACCOUNT_LOCKED' ||
+          result.code === 'RATE_LIMITED' ||
+          result.code === 'ACTIVATION_EXPIRED' ||
+          Boolean(result.lockedUntil);
         setIsLockedMsg(locked);
-        setErrorMsg(resData.error || 'NIK atau kata sandi salah');
-      } catch {
-        setErrorMsg('NIK atau kata sandi salah');
+        setErrorMsg(result.error || 'NIK atau kata sandi salah');
+        onLoginAuditEvent?.({
+          nik: cleanNik,
+          success: false,
+          reason: result.code || 'invalid_credentials',
+        });
+        return;
       }
 
       onLoginAuditEvent?.({
         nik: cleanNik,
-        success: false,
-        reason: code || 'invalid_credentials',
+        success: true,
+        uid: result.user.uid,
       });
+      onAuthenticated(result.user, result.policy);
+    } catch {
+      setErrorMsg('Gagal menghubungi server autentikasi. Periksa koneksi Anda.');
     } finally {
       setIsSubmitting(false);
     }
@@ -119,10 +86,26 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
         setErrorMsg('Akses ditolak: Akun Google tersebut tidak terdaftar sebagai Administrator Utama.');
         return;
       }
-      onLoginAuditEvent?.({ nik: 'ADMINUTAMA', success: true, uid: cred.user.uid });
+      const idToken = await cred.user.getIdToken();
+      const result = await loginWithGoogleOwnerToken(idToken);
+      if (!result.ok || !result.user) {
+        await signOut(auth).catch(() => {});
+        setErrorMsg(result.error || 'Gagal memverifikasi sesi Administrator Utama.');
+        return;
+      }
+      onLoginAuditEvent?.({ nik: 'ADMINUTAMA', success: true, uid: result.user.uid });
+      onAuthenticated(result.user, result.policy);
     } catch (err: any) {
-      if (err?.code !== 'auth/popup-closed-by-user') {
-        setErrorMsg('Gagal masuk menggunakan akun Google Administrator.');
+      if (err?.code === 'auth/popup-blocked') {
+        setErrorMsg('Popup Google diblokir oleh browser. Izinkan popup untuk situs ini lalu coba lagi.');
+      } else if (err?.code === 'auth/unauthorized-domain') {
+        setErrorMsg('Domain ini belum terdaftar pada Authorized Domains Firebase Authentication.');
+      } else if (err?.code !== 'auth/popup-closed-by-user') {
+        setErrorMsg(
+          err?.message
+            ? `Gagal masuk menggunakan akun Google Administrator (${err.code || err.message}).`
+            : 'Gagal masuk menggunakan akun Google Administrator.'
+        );
       }
     } finally {
       setIsGoogleLoading(false);
@@ -130,17 +113,17 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
   };
 
   return (
-    <div className="min-h-[100dvh] bg-[#F5F7F9] text-[#263238] flex flex-col items-center justify-center px-4 py-6">
-      <div className="w-full max-w-[390px] bg-white border border-[#E5E7EB] rounded-2xl shadow-[0_12px_36px_-12px_rgba(38,50,56,0.14)] overflow-hidden">
-        {/* Header Bar */}
-        <div className="h-1.5 w-full bg-gradient-to-r from-[#79CDD0] via-[#A2C02F] to-[#FCB040]" />
+    <div className="min-h-[100dvh] bg-[#F5F7F9] text-[#263238] flex flex-col items-center px-4 py-3 sm:py-5 overflow-y-auto">
+      <div className="my-auto w-full max-w-[400px] bg-white border border-[#E5E7EB] rounded-2xl shadow-[0_12px_36px_-12px_rgba(38,50,56,0.14)] overflow-hidden">
+        <div className="h-1 w-full bg-gradient-to-r from-[#79CDD0] via-[#A2C02F] to-[#FCB040]" />
 
-        <div className="pt-2 px-5 pb-5 sm:px-6 sm:pb-6">
-          <div className="flex flex-col items-center text-center mb-4">
+        <div className="px-5 py-4 sm:px-6 sm:py-5">
+          <div className="flex flex-col items-center text-center mb-3.5">
             <img
               src="/assets/aistudio/Logo_WHMS_dengan_Siluet_Satwa_liar-dikompresi_98931e87.jpg"
               alt="Logo WHMS WHU Operational CGK"
-              className="w-48 sm:w-52 max-w-full h-auto object-contain -mb-2"
+              referrerPolicy="no-referrer"
+              className="h-16 sm:h-20 w-auto max-w-full object-contain mb-1"
               onError={(e) => {
                 (e.currentTarget as HTMLImageElement).style.display = 'none';
               }}
@@ -151,34 +134,30 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
             <h1 className="text-lg font-extrabold text-[#263238] leading-tight">
               WHU Operational System
             </h1>
-          </div>
-
-          <div className="mb-5 p-3 rounded-xl bg-[#E8F7F7]/70 border border-[#79CDD0]/50 flex items-start gap-2.5">
-            <ShieldCheck className="w-5 h-5 text-[#0E6B6E] flex-shrink-0 mt-0.5" />
-            <p className="text-xs text-[#263238] leading-relaxed">
-              Masuk menggunakan <strong>NIK karyawan</strong> yang telah didaftarkan oleh Administrator pada Menu Pleton.
+            <p className="mt-1 text-xs text-[#64748B] leading-snug">
+              Masuk dengan NIK karyawan terdaftar atau akun Administrator Utama.
             </p>
           </div>
 
           {displayError && (
             <div
               role="alert"
-              className={`mb-4 p-3 rounded-xl border text-sm flex items-start gap-2.5 ${
+              className={`mb-3 p-2.5 rounded-xl border text-xs flex items-start gap-2 ${
                 isLockedMsg
                   ? 'bg-[#FFF4E5] border-[#FCB040] text-[#7A4400]'
                   : 'bg-[#FFF0EE] border-[#F26657]/60 text-[#9F1D11]'
               }`}
             >
-              <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
               <span className="leading-snug font-medium">{displayError}</span>
             </div>
           )}
 
-          <form onSubmit={handleNikLogin} className="space-y-4" noValidate>
+          <form onSubmit={handleNikLogin} className="space-y-3" noValidate>
             <div>
               <label
                 htmlFor="whu-login-nik"
-                className="block text-sm font-semibold text-[#263238] mb-1.5"
+                className="block text-xs font-semibold text-[#263238] mb-1"
               >
                 NIK Karyawan
               </label>
@@ -192,7 +171,7 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
                 value={nik}
                 onChange={(e) => setNik(e.target.value)}
                 disabled={isSubmitting}
-                className="w-full min-h-[46px] px-3.5 py-2.5 text-base bg-white border border-[#CBD5E1] rounded-xl text-[#263238] placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#79CDD0] focus:border-[#0E6B6E]"
+                className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-[#CBD5E1] rounded-xl text-[#263238] placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#79CDD0] focus:border-[#0E6B6E]"
                 required
               />
             </div>
@@ -200,7 +179,7 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
             <div>
               <label
                 htmlFor="whu-login-password"
-                className="block text-sm font-semibold text-[#263238] mb-1.5"
+                className="block text-xs font-semibold text-[#263238] mb-1"
               >
                 Kata Sandi
               </label>
@@ -213,16 +192,16 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   disabled={isSubmitting}
-                  className="w-full min-h-[46px] pl-3.5 pr-12 py-2.5 text-base bg-white border border-[#CBD5E1] rounded-xl text-[#263238] placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#79CDD0] focus:border-[#0E6B6E]"
+                  className="w-full min-h-[42px] pl-3 pr-11 py-2 text-sm bg-white border border-[#CBD5E1] rounded-xl text-[#263238] placeholder:text-[#94A3B8] focus:outline-none focus:ring-2 focus:ring-[#79CDD0] focus:border-[#0E6B6E]"
                   required
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((prev) => !prev)}
                   aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center rounded-lg text-[#64748B] hover:text-[#263238] hover:bg-[#F5F7F9] cursor-pointer"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center rounded-lg text-[#64748B] hover:text-[#263238] hover:bg-[#F5F7F9] cursor-pointer"
                 >
-                  {showPassword ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
             </div>
@@ -230,28 +209,27 @@ export const LoginGateView: React.FC<LoginGateViewProps> = ({
             <button
               type="submit"
               disabled={isSubmitting || isGoogleLoading}
-              className="w-full min-h-[48px] bg-[#0E6B6E] hover:bg-[#0A5457] active:scale-[0.99] disabled:opacity-60 text-white font-bold text-base rounded-xl shadow-sm transition flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[44px] px-4 py-2 bg-[#0E6B6E] hover:bg-[#0A5457] active:scale-[0.99] disabled:opacity-60 text-white font-bold text-sm rounded-xl shadow-sm transition flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
             >
-              <Lock className="w-4 h-4" />
+              <Lock className="w-4 h-4 shrink-0" />
               <span>{isSubmitting ? 'Memverifikasi...' : 'Masuk'}</span>
             </button>
           </form>
 
-          {/* Secondary Owner Bootstrap Google Sign-In */}
-          <div className="mt-5 pt-4 border-t border-[#E5E7EB]">
+          <div className="mt-3.5 pt-3 border-t border-[#E5E7EB]">
             <button
               type="button"
               onClick={handleGoogleOwnerSignIn}
               disabled={isSubmitting || isGoogleLoading}
-              className="w-full min-h-[44px] px-3 py-2 bg-[#F8FAFC] hover:bg-[#E8F7F7] border border-[#CBD5E1] text-[#263238] text-sm font-semibold rounded-xl transition flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[42px] px-4 py-2 bg-[#F8FAFC] hover:bg-[#E8F7F7] border border-[#CBD5E1] text-[#263238] text-sm font-semibold rounded-xl transition flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
             >
-              <UserCheck className="w-4 h-4 text-[#0E6B6E]" />
+              <UserCheck className="w-4 h-4 text-[#0E6B6E] shrink-0" />
               <span>
                 {isGoogleLoading ? 'Membuka Google...' : 'Masuk Admin Utama (Google)'}
               </span>
             </button>
-            <p className="mt-3 text-xs text-center text-[#64748B] leading-relaxed">
-              Login pertama kali menggunakan password awal = NIK karyawan. Lupa kata sandi atau akun terkunci? Hubungi Administrator Unit WHU.
+            <p className="mt-2 text-[11px] text-center text-[#64748B] leading-snug">
+              Personel baru login dengan password awal dari Admin &amp; wajib ganti sandi pada login pertama.
             </p>
           </div>
         </div>

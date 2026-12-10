@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx-js-style';
 import { PatrolSession } from '../types';
 import { printHtmlDocument } from './pageExportHandler';
+import { getWildlifeLogoUrl } from './wildlifeLogo';
 
 const AIRPORT_NAME = 'BANDARA INTERNASIONAL SOEKARNO-HATTA (CGK / WIII)';
 const UNIT_NAME = 'UNIT WILDLIFE HAZARD MANAGEMENT — AIRPORT OPERATION & SAFETY';
@@ -101,11 +102,18 @@ export function exportPatrolSessionToPdf(session: PatrolSession): void {
   const htmlBody = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #0f172a; max-width: 820px; margin: 0 auto; padding: 24px 32px; background: #ffffff;">
       <!-- KOP RESMI LAPORAN -->
-      <div style="display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 3px double #0284c7; padding-bottom: 14px; margin-bottom: 18px;">
-        <div>
-          <div style="font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #0284c7; text-transform: uppercase;">INJOURNEY AVIATION SERVICES — SISI UDARA</div>
-          <div style="font-size: 14px; font-weight: 800; color: #0f172a; margin-top: 2px;">${AIRPORT_NAME}</div>
-          <div style="font-size: 11px; font-weight: 600; color: #475569;">${UNIT_NAME}</div>
+      <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 3px double #0284c7; padding-bottom: 14px; margin-bottom: 18px; gap: 12px;">
+        <div style="display: flex; align-items: center; gap: 12px;">
+          <img
+            src="${getWildlifeLogoUrl()}"
+            alt="Logo WHMS Wildlife Hazard CGK"
+            style="width: 52px; height: 52px; object-fit: contain; border-radius: 6px; background: #ffffff; border: 1px solid #cbd5e1; padding: 2px; flex-shrink: 0;"
+          />
+          <div>
+            <div style="font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #0284c7; text-transform: uppercase;">INJOURNEY AVIATION SERVICES — SISI UDARA</div>
+            <div style="font-size: 14px; font-weight: 800; color: #0f172a; margin-top: 2px;">${AIRPORT_NAME}</div>
+            <div style="font-size: 11px; font-weight: 600; color: #475569;">${UNIT_NAME}</div>
+          </div>
         </div>
         <div style="text-align: right;">
           <div style="display: inline-block; padding: 4px 10px; border-radius: 4px; font-size: 10px; font-weight: 800; background: ${statusBg}; color: ${statusColor}; border: 1px solid currentColor;">

@@ -33,6 +33,7 @@ import {
   formatShortDateIndo,
   renderWorOfficial2PageHtml,
 } from './worObservationEngine';
+import { getWildlifeLogoUrl, waitForIframeImagesAndPrint } from './wildlifeLogo';
 
 const AIRPORT_NAME = 'PT Angkasa Pura Indonesia – Bandara Internasional Soekarno-Hatta (CGK)';
 const UNIT_NAME = 'Unit Wildlife Hazard Management — Divisi ARFF Bandara Soekarno-Hatta';
@@ -149,27 +150,7 @@ export function printHtmlDocument(
   doc.write(fullHtml);
   doc.close();
 
-  iframe.onload = () => {
-    setTimeout(() => {
-      try {
-        iframe.contentWindow?.focus();
-        iframe.contentWindow?.print();
-      } catch (err) {
-        console.error('Print iframe trigger error:', err);
-        window.print();
-      }
-    }, 450);
-  };
-
-  // Fallback trigger if onload already fired
-  setTimeout(() => {
-    try {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-    } catch {
-      // ignore
-    }
-  }, 900);
+  waitForIframeImagesAndPrint(iframe, () => window.print(), 300);
 }
 
 /**
@@ -188,9 +169,11 @@ export function renderKopSuratHtml(docTitle: string, periodeStr: string, subtitl
     <div style="border-bottom: 2.5px double #0f172a; padding-bottom: 10px; margin-bottom: 14px;">
       <div style="display: flex; align-items: center; justify-content: space-between;">
         <div style="display: flex; align-items: center; gap: 10px;">
-          <div style="width: 40px; height: 40px; background: #0284c7; color: #ffffff; border-radius: 6px; display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 16px; border: 1.5px solid #0369a1;">
-            CGK
-          </div>
+          <img
+            src="${getWildlifeLogoUrl()}"
+            alt="Logo WHMS Wildlife Hazard CGK"
+            style="width: 48px; height: 48px; object-fit: contain; border-radius: 6px; background: #ffffff; border: 1px solid #cbd5e1; padding: 2px; flex-shrink: 0;"
+          />
           <div>
             <div style="font-size: 13px; font-weight: 800; color: #0f172a; letter-spacing: 0.5px;">PT ANGKASA PURA INDONESIA</div>
             <div style="font-size: 11px; font-weight: 700; color: #0284c7;">DIVISI ARFF — BANDARA INTERNASIONAL SOEKARNO-HATTA (CGK)</div>
@@ -497,8 +480,7 @@ export function exportHarianToPdf(
   );
   const periodeStr = formatMonthYearIndo(activeMonth);
   const printDateWib = formatShortDateIndo(new Date().toISOString().slice(0, 10));
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const logoUrl = `${origin}/assets/aistudio/Logo_WHMS_dengan_Siluet_Satwa_liar-dikompresi_98931e87.jpg`;
+  const logoUrl = getWildlifeLogoUrl();
 
   const pagesHtml =
     filtered.length > 0
@@ -582,15 +564,7 @@ export function exportHarianToPdf(
   doc.write(fullHtml);
   doc.close();
 
-  setTimeout(() => {
-    try {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-    } catch (err) {
-      console.error('Print iframe trigger error:', err);
-      window.print();
-    }
-  }, 400);
+  waitForIframeImagesAndPrint(iframe, () => window.print(), 250);
 }
 
 /**

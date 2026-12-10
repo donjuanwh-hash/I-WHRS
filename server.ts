@@ -2,11 +2,84 @@ import express, { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import https from 'https';
+import cookieParser from 'cookie-parser';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  AuthSettings,
+  AuthUserRow,
+  ServerAccountStatus,
+  ServerRosterMode,
+  ServerShiftDinas,
+  ServerTipePenugasanHarian,
+  ServerUserRole,
+  SessionRecord,
+  checkAndRecordIpRateLimit,
+  computeDinasAktif,
+  createSession,
+  deleteJadwalDinasById,
+  deletePenugasanHarianById,
+  dummyPasswordVerify,
+  findUserById,
+  findUserByNik,
+  formatWibDateTime,
+  generateMonthlyScheduleFromPattern,
+  getAuthDb,
+  getAuthSettings,
+  getRecentPasswordHashes,
+  getRosterConfig,
+  getSessionByRawSid,
+  getWibPartsFull,
+  hashPassword,
+  isValidHhMm,
+  isValidIsoDate,
+  listAllUsers,
+  listPletons,
+  maskNik,
+  normalizeJenisPenugasan,
+  normalizeNik,
+  normalizeRoles,
+  queryAuditLogs,
+  queryJadwalDinasRange,
+  resolvePatternPleton,
+  revokeAllUserSessions,
+  revokeSessionByHash,
+  revokeSessionByRawSid,
+  rotateSession,
+  savePasswordHashHistory,
+  serializePublicUser,
+  serializeStaffDirectoryUser,
+  touchSessionActivity,
+  updateAuthSettings,
+  updateRosterConfig,
+  upsertJadwalDinas,
+  upsertPenugasanHarian,
+  validatePasswordPolicy,
+  verifyPassword,
+  writeAuditLog,
+} from './server/authDb';
+import {
+  correctPatrolTimeServer,
+  createCustomSpeciesReviewServer,
+  createOfficialReportServer,
+  deleteOfficialReportServer,
+  getOfficialReportSettingsServer,
+  handlePatrolActionServer,
+  importMasterBurungBab2SeedServer,
+  listCustomSpeciesReviewsServer,
+  listMasterBurungBab2Server,
+  listOfficialReportsForActorServer,
+  reviewCustomSpeciesServer,
+  updateMasterBurungBab2ItemServer,
+  updateOfficialReportServer,
+  updateOfficialReportSettingsServer,
+  verifyOfficialReportInDbServer,
+} from './server/officialReportsRepo';
 
-const app = express();
-const PORT = 3000;
+export const app = express();
+const PORT = Number(process.env.PORT || 3000);
+app.set('trust proxy', 1);
 
 // Load public Firebase config from firebase-applet-config.json (no secrets)
 let FIREBASE_PROJECT_ID = 'lyrical-mind-zcjpc';
@@ -23,12 +96,88 @@ try {
   // Use defaults
 }
 
-function isAllowedOrigin(origin?: string): boolean {
-  if (!origin) return true; // same-origin / server-to-server
-  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
-  if (/^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9.-]+\.run\.app$/i.test(origin)) return true;
-  if (process.env.APP_URL && origin === process.env.APP_URL) return true;
+function normalizeOriginString(val?: string): string {
+  if (!val) return '';
+  try {
+    return new URL(val.trim()).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function getRequestHosts(req?: Request): Set<string> {
+  const hosts = new Set<string>();
+  if (!req) return hosts;
+  for (const rawHeader of [req.headers['x-forwarded-host'], req.headers.host]) {
+    if (!rawHeader) continue;
+    const str = Array.isArray(rawHeader) ? rawHeader.join(',') : String(rawHeader);
+    for (const part of str.split(',')) {
+      const cleaned = part.trim().toLowerCase();
+      if (cleaned) {
+        hosts.add(cleaned);
+        hosts.add(cleaned.replace(/:(80|443)$/, ''));
+      }
+    }
+  }
+  return hosts;
+}
+
+function isAllowedOrigin(origin?: string, req?: Request): boolean {
+  if (!origin) return true; // direct CLI / curl / non-browser requests without Origin
+  if (origin === 'null') return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  const originNorm = parsed.origin.toLowerCase();
+  const originHost = parsed.host.toLowerCase();
+  const originHostNoPort = originHost.replace(/:(80|443)$/, '');
+
+  // Same-origin against actual request Host / X-Forwarded-Host (covers any custom domain, Cloud Run URL, or preview proxy)
+  const reqHosts = getRequestHosts(req);
+  if (reqHosts.has(originHost) || reqHosts.has(originHostNoPort)) {
+    return true;
+  }
+
+  // Localhost / loopback / private LAN dev IPs
+  if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(originNorm)) return true;
+  if (
+    /^https?:\/\/(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$/i.test(
+      originNorm
+    )
+  ) {
+    return true;
+  }
+
+  // Google Cloud Run, AI Studio / usercontent preview, and Firebase Hosting domains
+  if (/^https:\/\/[a-z0-9-]+\.[a-z0-9.-]+\.run\.app$/i.test(originNorm)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.(web\.app|firebaseapp\.com)$/i.test(originNorm)) return true;
+  if (/^https:\/\/[a-z0-9.-]+\.(usercontent\.goog|googleusercontent\.com)$/i.test(originNorm)) return true;
+
+  // Explicit env allowlist (supports trailing slashes via URL normalization)
+  const envOrigins = [process.env.APP_URL, ...(process.env.ALLOWED_ORIGINS || '').split(',')];
+  for (const candidate of envOrigins) {
+    const norm = normalizeOriginString(candidate);
+    if (norm && norm === originNorm) return true;
+  }
+
   return false;
+}
+
+function isOriginMatchingUrl(originOrReferer: string, req?: Request): boolean {
+  try {
+    const u = new URL(originOrReferer);
+    return isAllowedOrigin(u.origin, req);
+  } catch {
+    return false;
+  }
 }
 
 app.use((req, res, next) => {
@@ -37,11 +186,13 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Vary', 'Origin');
 
-  if (origin && isAllowedOrigin(origin)) {
+  if (origin && isAllowedOrigin(origin, req)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-CSRF-Token');
   } else if (origin && req.path.startsWith('/api/')) {
+    setNoStoreHeaders(res);
     return res.status(403).json({ ok: false, error: 'Origin tidak diizinkan.' });
   }
 
@@ -51,11 +202,85 @@ app.use((req, res, next) => {
   next();
 });
 
+app.use(cookieParser());
 app.use(express.json({ limit: '50mb' }));
 
+// Ensure SQLite auth database initializes cleanly on startup
+getAuthDb();
+
 // =========================================================================
-// FIREBASE ID TOKEN VERIFICATION & ACTIVE ACCOUNT GUARD (STARTER TIER SAFE)
+// COOKIES, SESSION, CSRF, AND FIREBASE OWNER TOKEN VERIFICATION
 // =========================================================================
+const SESSION_COOKIE_NAME = 'whu_session';
+const CSRF_COOKIE_NAME = 'whu_csrf';
+
+function setNoStoreHeaders(res: Response) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const xfp = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || xfp === 'https';
+}
+
+function buildCookieString(
+  name: string,
+  value: string,
+  opts: { httpOnly: boolean; isHttps: boolean; maxAgeSec?: number }
+): string {
+  const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/'];
+  if (typeof opts.maxAgeSec === 'number') {
+    parts.push(`Max-Age=${Math.max(0, Math.floor(opts.maxAgeSec))}`);
+  }
+  if (opts.httpOnly) {
+    parts.push('HttpOnly');
+  }
+  if (opts.isHttps) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function setSessionCookies(res: Response, req: Request, rawSid: string, csrfToken: string) {
+  const isHttps = isHttpsRequest(req);
+  res.setHeader('Set-Cookie', [
+    buildCookieString(SESSION_COOKIE_NAME, rawSid, { httpOnly: true, isHttps }),
+    buildCookieString(CSRF_COOKIE_NAME, csrfToken, { httpOnly: false, isHttps }),
+  ]);
+}
+
+function setPreLoginCsrfCookie(res: Response, req: Request, token: string) {
+  const isHttps = isHttpsRequest(req);
+  res.append('Set-Cookie', buildCookieString(CSRF_COOKIE_NAME, token, { httpOnly: false, isHttps }));
+}
+
+function clearSessionCookies(res: Response, req: Request) {
+  const isHttps = isHttpsRequest(req);
+  res.setHeader('Set-Cookie', [
+    buildCookieString(SESSION_COOKIE_NAME, '', { httpOnly: true, isHttps, maxAgeSec: 0 }),
+    buildCookieString(CSRF_COOKIE_NAME, '', { httpOnly: false, isHttps, maxAgeSec: 0 }),
+  ]);
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
 interface VerifiedFirebaseToken {
   uid: string;
   email?: string;
@@ -63,18 +288,49 @@ interface VerifiedFirebaseToken {
   signInProvider?: string;
 }
 
-interface VerifiedActiveUser extends VerifiedFirebaseToken {
-  role: 'petugas' | 'supervisor' | 'admin';
+interface VerifiedActiveUser {
+  uid: string;
+  id: string;
+  nik: string;
+  nama: string;
+  jabatan: string;
+  role: ServerUserRole;
+  peran: ServerUserRole[];
+  jenis_penugasan: 'Tetap' | 'Dinamis';
+  nip_laporan: string | null;
   pleton: string;
-  accountStatus: string;
+  accountStatus: ServerAccountStatus;
   mustChangePassword: boolean;
   isBootstrapOwner: boolean;
+  email?: string;
 }
 
 interface AuthenticatedRequest extends Request {
-  authToken?: string;
-  authUser?: VerifiedFirebaseToken;
+  sessionRecord?: SessionRecord;
+  sessionUserRow?: AuthUserRow;
+  rawSid?: string;
+  sessionExpiredReason?: string;
   activeUser?: VerifiedActiveUser;
+  authUser?: VerifiedFirebaseToken;
+}
+
+function toVerifiedActiveUser(u: AuthUserRow): VerifiedActiveUser {
+  return {
+    uid: u.id,
+    id: u.id,
+    nik: u.nik || '',
+    nama: u.nama,
+    jabatan: u.jabatan,
+    role: u.peran[0] || 'petugas',
+    peran: u.peran,
+    jenis_penugasan: u.jenis_penugasan,
+    nip_laporan: u.nip_laporan,
+    pleton: u.pleton,
+    accountStatus: u.status,
+    mustChangePassword: u.wajib_ganti_password,
+    isBootstrapOwner: u.id === 'owner-google',
+    email: u.email || undefined,
+  };
 }
 
 let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
@@ -122,7 +378,6 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseT
   const certs = await getGoogleSecureTokenCerts();
   let pem = certs[header.kid];
   if (!pem) {
-    // Force refresh cert cache once if kid rotated
     cachedCerts = null;
     const freshCerts = await getGoogleSecureTokenCerts();
     pem = freshCerts[header.kid];
@@ -165,237 +420,154 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseT
   };
 }
 
-function parseFirestoreFieldValue(val: any): any {
-  if (!val || typeof val !== 'object') return undefined;
-  if ('stringValue' in val) return val.stringValue;
-  if ('booleanValue' in val) return Boolean(val.booleanValue);
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('nullValue' in val) return null;
-  if ('timestampValue' in val) return val.timestampValue;
-  return undefined;
-}
-
-const activeProfileCache = new Map<string, { profile: VerifiedActiveUser; expiresAt: number }>();
-
-async function fetchVerifiedActiveProfile(
-  idToken: string,
-  decoded: VerifiedFirebaseToken,
-  bypassCache: boolean = false
-): Promise<VerifiedActiveUser> {
-  const isBootstrapOwner =
-    decoded.email?.toLowerCase() === OWNER_BOOTSTRAP_EMAIL && decoded.emailVerified === true;
-
-  if (!bypassCache) {
-    const hit = activeProfileCache.get(decoded.uid);
-    if (hit && Date.now() < hit.expiresAt) {
-      return hit.profile;
-    }
+function attachSessionMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const rawSid = typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string' ? req.cookies[SESSION_COOKIE_NAME] : '';
+  if (!rawSid) {
+    return next();
+  }
+  const session = getSessionByRawSid(rawSid);
+  if (!session || session.revoked === 1) {
+    clearSessionCookies(res, req);
+    return next();
   }
 
-  // Fetch /users/{uid} via Firestore REST API using the caller's own Firebase ID Token
-  const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    FIREBASE_PROJECT_ID
-  )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents/users/${encodeURIComponent(
-    decoded.uid
-  )}`;
-
-  let docFields: Record<string, any> | null = null;
-  try {
-    const resp = await fetch(docUrl, {
-      headers: { Authorization: `Bearer ${idToken}` },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (resp.ok) {
-      const json = (await resp.json()) as { fields?: Record<string, any> };
-      if (json?.fields) {
-        docFields = {};
-        for (const [k, v] of Object.entries(json.fields)) {
-          docFields[k] = parseFirestoreFieldValue(v);
-        }
-      }
-    }
-  } catch {
-    // Handle below
-  }
-
-  if (!docFields) {
-    if (isBootstrapOwner) {
-      const ownerProfile: VerifiedActiveUser = {
-        ...decoded,
-        role: 'admin',
-        pleton: 'Office Hour',
-        accountStatus: 'aktif',
-        mustChangePassword: false,
-        isBootstrapOwner: true,
-      };
-      activeProfileCache.set(decoded.uid, { profile: ownerProfile, expiresAt: Date.now() + 15000 });
-      return ownerProfile;
-    }
-    throw new Error('Akun tidak terdaftar pada sistem Pleton.');
-  }
-
-  const accountStatus = String(docFields.accountStatus || 'nonaktif');
-  const mustChangePassword = Boolean(docFields.mustChangePassword);
-  const roleRaw = String(docFields.role || 'petugas');
-  const role: 'petugas' | 'supervisor' | 'admin' =
-    roleRaw === 'admin' || roleRaw === 'supervisor' ? roleRaw : 'petugas';
-  const pleton = String(docFields.pleton || '');
-
-  if (accountStatus === 'nonaktif') {
-    throw new Error('Akun dinonaktifkan oleh Administrator.');
-  }
-  if (accountStatus === 'terkunci') {
-    throw new Error('Akun terkunci. Hubungi Administrator.');
-  }
-  if (mustChangePassword || accountStatus === 'belum_diaktifkan') {
-    throw new Error('Akun wajib mengganti kata sandi awal sebelum mengakses data.');
-  }
-  if (accountStatus !== 'aktif') {
-    throw new Error('Status akun belum aktif.');
-  }
-
-  const profile: VerifiedActiveUser = {
-    ...decoded,
-    role: isBootstrapOwner ? 'admin' : role,
-    pleton,
-    accountStatus,
-    mustChangePassword,
-    isBootstrapOwner,
-  };
-  activeProfileCache.set(decoded.uid, { profile, expiresAt: Date.now() + 15000 });
-  return profile;
-}
-
-function extractBearerToken(req: Request): string | null {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || typeof authHeader !== 'string') return null;
-  const m = authHeader.match(/^Bearer\s+(.+)$/i);
-  return m ? m[1].trim() : null;
-}
-
-async function requireActiveAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const token = extractBearerToken(req);
-  if (!token) {
-    return res.status(401).json({ ok: false, error: 'Autentikasi wajib untuk mengakses layanan ini.' });
-  }
-  try {
-    const decoded = await verifyFirebaseIdToken(token);
-    const activeUser = await fetchVerifiedActiveProfile(token, decoded);
-    req.authToken = token;
-    req.authUser = decoded;
-    req.activeUser = activeUser;
-    next();
-  } catch (err: any) {
-    const msg = err?.message || 'Sesi tidak valid atau telah berakhir.';
-    const status = msg.includes('wajib mengganti') || msg.includes('dinonaktifkan') || msg.includes('terkunci') || msg.includes('tidak terdaftar') ? 403 : 401;
-    return res.status(status).json({ ok: false, error: msg });
-  }
-}
-
-async function requireAdminAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const token = extractBearerToken(req);
-  if (!token) {
-    return res.status(401).json({ ok: false, error: 'Autentikasi wajib.' });
-  }
-  try {
-    const decoded = await verifyFirebaseIdToken(token);
-    const activeUser = await fetchVerifiedActiveProfile(token, decoded, true);
-    if (activeUser.role !== 'admin' && !activeUser.isBootstrapOwner) {
-      return res.status(403).json({ ok: false, error: 'Akses ditolak: Khusus Administrator.' });
-    }
-    req.authToken = token;
-    req.authUser = decoded;
-    req.activeUser = activeUser;
-    next();
-  } catch (err: any) {
-    return res.status(401).json({ ok: false, error: err?.message || 'Otorisasi gagal.' });
-  }
-}
-
-// =========================================================================
-// SERVER-SIDE RATE LIMITING & LOGIN LOCKOUT (5 FAILURES -> 15 MIN LOCK)
-// =========================================================================
-const MAX_LOGIN_FAILURES = 5;
-const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 menit
-const IP_LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const MAX_IP_LOGIN_ATTEMPTS = 15;
-
-interface LoginAttemptRecord {
-  failedCount: number;
-  lockedUntilMs: number;
-  lastAttemptMs: number;
-}
-const loginAttemptsByNik = new Map<string, LoginAttemptRecord>();
-const loginWindowByIp = new Map<string, { timestamps: number[] }>();
-
-interface SecurityAuditEvent {
-  id: string;
-  timestamp: string;
-  action: 'LOGIN_FAILED' | 'ACCOUNT_LOCKED' | 'ACCOUNT_UNLOCKED';
-  nikMasked: string;
-  detail: string;
-  ip: string;
-}
-const securityEvents: SecurityAuditEvent[] = [];
-
-function maskNikValue(nikKey: string): string {
-  if (!nikKey || nikKey.length <= 4) return '••••';
-  return `••••${nikKey.slice(-4)}`;
-}
-
-function pushSecurityEvent(
-  action: SecurityAuditEvent['action'],
-  nikKey: string,
-  detail: string,
-  ip: string
-) {
-  const nikMasked = maskNikValue(nikKey);
-  securityEvents.unshift({
-    id: `sec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: new Date().toISOString(),
-    action,
-    nikMasked,
-    detail,
-    ip,
-  });
-  if (securityEvents.length > 500) {
-    securityEvents.length = 500;
-  }
-}
-
-function getClientIp(req: Request): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
-  }
-  return req.ip || req.socket.remoteAddress || 'unknown';
-}
-
-function normalizeNikKey(raw: unknown): string {
-  return String(raw || '').replace(/\s+/g, '').trim().toUpperCase();
-}
-
-function checkAndRecordIpLoginRate(ip: string): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
-  const entry = loginWindowByIp.get(ip) || { timestamps: [] };
-  entry.timestamps = entry.timestamps.filter((t) => now - t < IP_LOGIN_WINDOW_MS);
-  if (entry.timestamps.length >= MAX_IP_LOGIN_ATTEMPTS) {
-    const oldest = entry.timestamps[0];
-    const retryAfterSec = Math.max(1, Math.ceil((IP_LOGIN_WINDOW_MS - (now - oldest)) / 1000));
-    loginWindowByIp.set(ip, entry);
-    return { allowed: false, retryAfterSec };
+  const settings = getAuthSettings();
+  if (now > session.absolute_expires_at || now > session.idle_expires_at) {
+    const expiredType = now > session.absolute_expires_at ? 'batas waktu sesi absolut' : 'sesi tidak aktif';
+    revokeSessionByHash(session.sid_hash);
+    const u = findUserById(session.user_id);
+    writeAuditLog({
+      userId: session.user_id,
+      nik: u?.nik,
+      nama: u?.nama,
+      aksi: 'SESSION_EXPIRED',
+      modul: 'auth',
+      recordId: session.user_id,
+      detail: `Sesi berakhir otomatis (${expiredType}).`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+    req.sessionExpiredReason = `Sesi Anda telah berakhir otomatis karena ${expiredType}. Silakan masuk kembali.`;
+    clearSessionCookies(res, req);
+    return next();
   }
-  entry.timestamps.push(now);
-  loginWindowByIp.set(ip, entry);
-  return { allowed: true, retryAfterSec: 0 };
+
+  const user = findUserById(session.user_id);
+  if (!user || user.status === 'nonaktif' || user.status === 'terkunci') {
+    revokeSessionByHash(session.sid_hash);
+    clearSessionCookies(res, req);
+    req.sessionExpiredReason =
+      user?.status === 'nonaktif'
+        ? 'Akun Anda dinonaktifkan oleh Administrator.'
+        : 'Sesi dihentikan karena status akun tidak aktif atau terkunci.';
+    return next();
+  }
+
+  // Refresh sliding idle expiry on valid activity
+  touchSessionActivity(session.sid_hash, settings);
+  req.sessionRecord = session;
+  req.sessionUserRow = user;
+  req.rawSid = rawSid;
+  req.activeUser = toVerifiedActiveUser(user);
+  next();
 }
 
-// Per-user Gemini API rate limit (5/min, 25/hour per authenticated UID)
+app.use('/api', attachSessionMiddleware);
+
+function requireCsrf(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return next();
+  }
+
+  const origin = req.headers.origin;
+  const referer = req.headers.referer;
+  if (origin && !isAllowedOrigin(origin, req)) {
+    return res.status(403).json({ ok: false, error: 'Origin tidak diizinkan.' });
+  }
+  if (referer && !isOriginMatchingUrl(referer, req)) {
+    return res.status(403).json({ ok: false, error: 'Referer tidak diizinkan.' });
+  }
+
+  const headerToken = typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'].trim() : '';
+
+  if (req.sessionRecord) {
+    if (!safeEqualStrings(headerToken, req.sessionRecord.csrf_token)) {
+      return res.status(403).json({ ok: false, error: 'Token keamanan CSRF tidak valid.' });
+    }
+    return next();
+  }
+
+  // Pre-login mutating routes (/api/auth/login, /api/auth/google-owner): double-submit cookie check if cookie exists
+  const cookieToken = typeof req.cookies?.[CSRF_COOKIE_NAME] === 'string' ? req.cookies[CSRF_COOKIE_NAME].trim() : '';
+  if (cookieToken && !safeEqualStrings(headerToken, cookieToken)) {
+    return res.status(403).json({ ok: false, error: 'Token keamanan CSRF pra-login tidak valid.' });
+  }
+  next();
+}
+
+function requireAuthenticated(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  setNoStoreHeaders(res);
+  if (!req.sessionUserRow || !req.activeUser || !req.sessionRecord) {
+    return res.status(401).json({
+      ok: false,
+      error: req.sessionExpiredReason || 'Autentikasi wajib untuk mengakses layanan ini.',
+    });
+  }
+  next();
+}
+
+function requireActiveAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  setNoStoreHeaders(res);
+  if (!req.sessionUserRow || !req.activeUser || !req.sessionRecord) {
+    return res.status(401).json({
+      ok: false,
+      error: req.sessionExpiredReason || 'Autentikasi wajib untuk mengakses layanan ini.',
+    });
+  }
+  if (req.sessionUserRow.status === 'nonaktif') {
+    return res.status(403).json({ ok: false, error: 'Akun dinonaktifkan oleh Administrator.' });
+  }
+  if (req.sessionUserRow.status === 'terkunci') {
+    return res.status(403).json({ ok: false, error: 'Akun terkunci. Hubungi Administrator.' });
+  }
+  if (req.sessionUserRow.wajib_ganti_password || req.sessionUserRow.status === 'belum_aktif') {
+    return res.status(403).json({
+      ok: false,
+      code: 'PASSWORD_CHANGE_REQUIRED',
+      error: 'Anda wajib mengganti kata sandi awal sebelum mengakses sistem.',
+    });
+  }
+  if (req.sessionUserRow.status !== 'aktif') {
+    return res.status(403).json({ ok: false, error: 'Status akun belum aktif.' });
+  }
+  next();
+}
+
+function requireRole(...allowedRoles: ServerUserRole[]) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    setNoStoreHeaders(res);
+    const user = req.sessionUserRow;
+    if (!user) {
+      return res.status(401).json({ ok: false, error: 'Autentikasi wajib.' });
+    }
+    const hasAllowed = user.peran.some((r) => allowedRoles.includes(r));
+    if (!hasAllowed) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Akses ditolak: Anda tidak memiliki hak peran untuk tindakan ini.',
+      });
+    }
+    next();
+  };
+}
+
+// Per-user Gemini API rate limit (5/min, 25/hour)
 const geminiUsageByUid = new Map<string, number[]>();
 
 function geminiRateLimitMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-  const uid = req.activeUser?.uid || req.authUser?.uid || getClientIp(req);
+  const uid = req.activeUser?.uid || getClientIp(req);
   const now = Date.now();
   const prev = (geminiUsageByUid.get(uid) || []).filter((ts) => now - ts < 60 * 60 * 1000);
   const lastMinCount = prev.filter((ts) => now - ts < 60 * 1000).length;
@@ -418,35 +590,74 @@ function geminiRateLimitMiddleware(req: AuthenticatedRequest, res: Response, nex
   next();
 }
 
-// Login Check (before calling Firebase Auth)
-app.post('/api/auth/login-check', (req, res) => {
-  const ip = getClientIp(req);
-  const nikKey = normalizeNikKey(req.body?.nik);
-  if (!nikKey) {
-    return res.status(400).json({ ok: false, error: 'NIK wajib diisi.' });
-  }
+// =========================================================================
+// AUTHENTICATION ENDPOINTS (FASE 1)
+// =========================================================================
 
-  const rec = loginAttemptsByNik.get(nikKey);
-  const now = Date.now();
-  if (rec && rec.lockedUntilMs > now) {
-    const remainingMin = Math.max(1, Math.ceil((rec.lockedUntilMs - now) / 60000));
-    return res.status(423).json({
-      ok: false,
-      locked: true,
-      lockedUntilIso: new Date(rec.lockedUntilMs).toISOString(),
-      retryAfterMinutes: remainingMin,
-      error: `Akun terkunci sementara karena ${MAX_LOGIN_FAILURES} kali percobaan login gagal berturut-turut. Coba lagi dalam ${remainingMin} menit atau hubungi Administrator untuk membuka kunci.`,
+app.get('/api/auth/csrf', (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const token =
+    req.sessionRecord?.csrf_token ||
+    (typeof req.cookies?.[CSRF_COOKIE_NAME] === 'string' && req.cookies[CSRF_COOKIE_NAME]) ||
+    crypto.randomBytes(24).toString('hex');
+  if (!req.sessionRecord) {
+    setPreLoginCsrfCookie(res, req, token);
+  }
+  res.json({ ok: true, csrfToken: token });
+});
+
+app.get('/api/auth/me', (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const settings = getAuthSettings();
+  if (!req.sessionUserRow || !req.sessionRecord) {
+    const preCsrf =
+      (typeof req.cookies?.[CSRF_COOKIE_NAME] === 'string' && req.cookies[CSRF_COOKIE_NAME]) ||
+      crypto.randomBytes(24).toString('hex');
+    setPreLoginCsrfCookie(res, req, preCsrf);
+    return res.json({
+      ok: true,
+      authenticated: false,
+      expiredReason: req.sessionExpiredReason || null,
+      policy: {
+        minPasswordLength: settings.min_password_length,
+        activationWindowDays: settings.activation_window_days,
+        idleTimeoutMinutes: settings.idle_timeout_minutes,
+        absoluteTimeoutHours: settings.absolute_timeout_hours,
+      },
     });
   }
 
-  // Expired lock resets counter cleanly
-  if (rec && rec.lockedUntilMs > 0 && rec.lockedUntilMs <= now) {
-    loginAttemptsByNik.delete(nikKey);
+  return res.json({
+    ok: true,
+    authenticated: true,
+    user: serializePublicUser(req.sessionUserRow),
+    csrfToken: req.sessionRecord.csrf_token,
+    policy: {
+      minPasswordLength: settings.min_password_length,
+      activationWindowDays: settings.activation_window_days,
+      idleTimeoutMinutes: settings.idle_timeout_minutes,
+      absoluteTimeoutHours: settings.absolute_timeout_hours,
+    },
+  });
+});
+
+app.post('/api/auth/login', requireCsrf, async (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const ip = getClientIp(req);
+  const userAgent = req.headers['user-agent'] || null;
+  const settings = getAuthSettings();
+
+  const nikClean = normalizeNik(req.body?.nik);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!nikClean || !password) {
+    return res.status(400).json({ ok: false, error: 'NIK karyawan dan kata sandi wajib diisi.' });
   }
 
-  const ipCheck = checkAndRecordIpLoginRate(ip);
-  if (!ipCheck.allowed) {
-    const waitMin = Math.max(1, Math.ceil(ipCheck.retryAfterSec / 60));
+  // Check general IP rate limit first
+  const generalIpCheck = checkAndRecordIpRateLimit(ip, 'general', settings, true);
+  if (!generalIpCheck.allowed) {
+    const waitMin = Math.max(1, Math.ceil(generalIpCheck.retryAfterSec / 60));
     return res.status(429).json({
       ok: false,
       rateLimited: true,
@@ -454,110 +665,1902 @@ app.post('/api/auth/login-check', (req, res) => {
     });
   }
 
-  return res.json({ ok: true, locked: false });
+  const user = findUserByNik(nikClean);
+
+  // Stricter IP rate limit for unactivated accounts (or unknown targets probing activation)
+  if (user && user.status === 'belum_aktif') {
+    const unactIpCheck = checkAndRecordIpRateLimit(ip, 'unactivated', settings, true);
+    if (!unactIpCheck.allowed) {
+      const waitMin = Math.max(1, Math.ceil(unactIpCheck.retryAfterSec / 60));
+      return res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        error: `Terlalu banyak percobaan login pada akun belum aktif dari perangkat ini. Tunggu ${waitMin} menit.`,
+      });
+    }
+  }
+
+  const db = getAuthDb();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // If account doesn't exist, has no password yet, or is nonaktif: constant-time verify & uniform error
+  if (!user || !user.nik || !user.hash_password || user.status === 'nonaktif') {
+    await dummyPasswordVerify(password);
+    writeAuditLog({
+      userId: user?.id || null,
+      nik: nikClean,
+      nama: user?.nama || null,
+      aksi: 'LOGIN_GAGAL',
+      modul: 'auth',
+      recordId: user?.id || maskNik(nikClean),
+      detail:
+        user?.status === 'nonaktif'
+          ? 'Login ditolak karena akun berstatus nonaktif.'
+          : 'Login gagal: kredensial tidak cocok atau akun belum memiliki sandi.',
+      ipAddress: ip,
+      userAgent,
+    });
+    return res.status(401).json({ ok: false, error: 'NIK atau kata sandi salah' });
+  }
+
+  // Check temporary lockout state
+  if (user.status === 'terkunci') {
+    const lockUntilMs = user.terkunci_hingga ? Date.parse(user.terkunci_hingga) : 0;
+    if (lockUntilMs > nowMs) {
+      const remainingMin = Math.max(1, Math.ceil((lockUntilMs - nowMs) / 60000));
+      await dummyPasswordVerify(password);
+      return res.status(423).json({
+        ok: false,
+        locked: true,
+        lockedUntilIso: user.terkunci_hingga,
+        retryAfterMinutes: remainingMin,
+        error: `Akun terkunci sementara akibat gagal login berulang. Coba lagi dalam ${remainingMin} menit atau hubungi Administrator untuk membuka kunci.`,
+      });
+    } else if (user.terkunci_hingga && lockUntilMs <= nowMs) {
+      // Lock duration naturally expired -> restore status cleanly
+      const restoredStatus: ServerAccountStatus = user.wajib_ganti_password ? 'belum_aktif' : 'aktif';
+      db.prepare(`
+        UPDATE users SET status = ?, login_gagal_berturut = 0, terkunci_hingga = NULL, updated_at = ?
+        WHERE id = ?
+      `).run(restoredStatus, nowIso, user.id);
+      user.status = restoredStatus;
+      user.login_gagal_berturut = 0;
+      user.terkunci_hingga = null;
+    } else {
+      // Permanent admin lock without expiry timestamp
+      await dummyPasswordVerify(password);
+      return res.status(423).json({
+        ok: false,
+        locked: true,
+        requiresAdminReset: true,
+        code: 'LOCKED_BY_ADMIN_RESET_REQUIRED',
+        error: 'Akun terkunci. Hubungi Administrator untuk membuka kunci atau reset kata sandi.',
+      });
+    }
+  }
+
+  // Check activation expiry BEFORE revealing password match
+  if (
+    user.status === 'belum_aktif' &&
+    user.batas_aktivasi_at &&
+    nowMs > Date.parse(user.batas_aktivasi_at)
+  ) {
+    await dummyPasswordVerify(password);
+    writeAuditLog({
+      userId: user.id,
+      nik: user.nik,
+      nama: user.nama,
+      aksi: 'LOGIN_GAGAL',
+      modul: 'auth',
+      recordId: user.id,
+      detail: 'Login ditolak: batas hari aktivasi akun awal telah kedaluwarsa (perlu reset Administrator).',
+      ipAddress: ip,
+      userAgent,
+    });
+    return res.status(401).json({ ok: false, error: 'NIK atau kata sandi salah' });
+  }
+
+  const passwordValid = await verifyPassword(password, user.hash_password);
+  if (!passwordValid) {
+    const nextFail = (user.login_gagal_berturut || 0) + 1;
+    const isUnactivated = user.status === 'belum_aktif';
+    const maxFails = isUnactivated
+      ? settings.unactivated_max_failed_attempts
+      : settings.max_failed_attempts;
+
+    if (nextFail >= maxFails) {
+      const lockUntilIso = isUnactivated
+        ? null
+        : new Date(nowMs + settings.lockout_minutes * 60 * 1000).toISOString();
+      db.prepare(`
+        UPDATE users SET status = 'terkunci', login_gagal_berturut = ?, terkunci_hingga = ?, updated_at = ?
+        WHERE id = ?
+      `).run(nextFail, lockUntilIso, nowIso, user.id);
+
+      writeAuditLog({
+        userId: user.id,
+        nik: user.nik,
+        nama: user.nama,
+        aksi: 'AKUN_TERKUNCI',
+        modul: 'auth',
+        recordId: user.id,
+        detail: isUnactivated
+          ? `Akun belum aktif dikunci permanen setelah ${nextFail}x gagal login berturut-turut (perlu reset/buka kunci Administrator).`
+          : `Akun dikunci sementara ${settings.lockout_minutes} menit setelah ${nextFail}x gagal login berturut-turut.`,
+        ipAddress: ip,
+        userAgent,
+      });
+
+      return res.status(423).json({
+        ok: false,
+        locked: true,
+        requiresAdminReset: isUnactivated,
+        code: isUnactivated ? 'LOCKED_BY_ADMIN_RESET_REQUIRED' : 'TEMPORARY_LOCKED',
+        lockedUntilIso: lockUntilIso,
+        retryAfterMinutes: isUnactivated ? null : settings.lockout_minutes,
+        error: isUnactivated
+          ? `Akun belum aktif dikunci setelah ${maxFails}x gagal login berturut-turut. Hubungi Administrator untuk membuka kunci atau reset kata sandi.`
+          : `Terlalu banyak percobaan gagal (${maxFails}x). Akun terkunci sementara selama ${settings.lockout_minutes} menit. Hubungi Administrator jika perlu dibuka lebih cepat.`,
+      });
+    }
+
+    db.prepare(`UPDATE users SET login_gagal_berturut = ?, updated_at = ? WHERE id = ?`)
+      .run(nextFail, nowIso, user.id);
+
+    writeAuditLog({
+      userId: user.id,
+      nik: user.nik,
+      nama: user.nama,
+      aksi: 'LOGIN_GAGAL',
+      modul: 'auth',
+      recordId: user.id,
+      detail: `Percobaan login gagal ke-${nextFail}.`,
+      ipAddress: ip,
+      userAgent,
+    });
+
+    return res.status(401).json({ ok: false, error: 'NIK atau kata sandi salah' });
+  }
+
+  // Successful credential check -> rotate/create fresh session ID & clear failure counter
+  db.prepare(`
+    UPDATE users SET login_gagal_berturut = 0, terkunci_hingga = NULL, terakhir_login_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(nowIso, nowIso, user.id);
+
+  const refreshedUser = findUserById(user.id)!;
+  const sessionInfo = rotateSession(req.rawSid, refreshedUser.id, settings, ip, userAgent);
+  setSessionCookies(res, req, sessionInfo.rawSid, sessionInfo.csrfToken);
+
+  writeAuditLog({
+    userId: refreshedUser.id,
+    nik: refreshedUser.nik,
+    nama: refreshedUser.nama,
+    aksi: 'LOGIN_BERHASIL',
+    modul: 'auth',
+    recordId: refreshedUser.id,
+    detail: `Login berhasil (${refreshedUser.peran.join(', ')} · ${refreshedUser.pleton}${
+      refreshedUser.wajib_ganti_password ? ' · wajib ganti sandi awal' : ''
+    }).`,
+    ipAddress: ip,
+    userAgent,
+  });
+
+  return res.json({
+    ok: true,
+    user: serializePublicUser(refreshedUser),
+    csrfToken: sessionInfo.csrfToken,
+    policy: {
+      minPasswordLength: settings.min_password_length,
+      activationWindowDays: settings.activation_window_days,
+      idleTimeoutMinutes: settings.idle_timeout_minutes,
+      absoluteTimeoutHours: settings.absolute_timeout_hours,
+    },
+  });
 });
 
-// Login Result Tracking
-app.post('/api/auth/login-result', async (req, res) => {
+// Optional secondary verified Google Owner Admin login bridge
+app.post('/api/auth/google-owner', requireCsrf, async (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
   const ip = getClientIp(req);
-  const nikKey = normalizeNikKey(req.body?.nik);
-  const success = Boolean(req.body?.success);
-  if (!nikKey) {
-    return res.status(400).json({ ok: false, error: 'NIK wajib diisi.' });
+  const userAgent = req.headers['user-agent'] || null;
+  const authHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const bodyToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+  const idToken = bodyToken || bearerToken;
+  if (!idToken) {
+    return res.status(400).json({ ok: false, error: 'Token Google wajib disertakan.' });
   }
-
-  if (success) {
-    // Require valid bearer token to reset lockout via success report
-    const token = extractBearerToken(req);
-    if (!token) {
-      return res.status(401).json({ ok: false, error: 'Token sesi diperlukan.' });
+  try {
+    const decoded = await verifyFirebaseIdToken(idToken);
+    if (!decoded.emailVerified || decoded.email?.toLowerCase() !== OWNER_BOOTSTRAP_EMAIL.toLowerCase()) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Akses ditolak: Akun Google tersebut tidak terdaftar sebagai Administrator Utama.',
+      });
     }
-    try {
-      await verifyFirebaseIdToken(token);
-      loginAttemptsByNik.delete(nikKey);
-      return res.json({ ok: true, locked: false });
-    } catch {
-      return res.status(401).json({ ok: false, error: 'Token sesi tidak sah.' });
+
+    const db = getAuthDb();
+    const nowIso = new Date().toISOString();
+    let ownerRow = findUserById('owner-google');
+    if (!ownerRow) {
+      db.prepare(`
+        INSERT INTO users (
+          id, nik, username, nama, jabatan, pleton, peran_json, jenis_penugasan,
+          nip_laporan, hash_password, status, wajib_ganti_password, email,
+          terakhir_login_at, created_at, updated_at
+        ) VALUES (
+          'owner-google', 'ADMINUTAMA', 'adminutama', 'Administrator Utama WHU',
+          'Airport Wildlife Hazard Administrator', 'Office Hour', '["admin"]', 'Tetap',
+          NULL, NULL, 'aktif', 0, ?, ?, ?, ?
+        )
+      `).run(decoded.email, nowIso, nowIso, nowIso);
+      ownerRow = findUserById('owner-google');
+    } else {
+      db.prepare(`UPDATE users SET terakhir_login_at = ?, updated_at = ? WHERE id = 'owner-google'`)
+        .run(nowIso, nowIso);
+      ownerRow = findUserById('owner-google');
     }
-  }
 
-  const now = Date.now();
-  const prev = loginAttemptsByNik.get(nikKey);
-  const baseCount = prev && (prev.lockedUntilMs === 0 || prev.lockedUntilMs > now) ? prev.failedCount : 0;
-  const nextCount = baseCount + 1;
+    const settings = getAuthSettings();
+    const sessionInfo = rotateSession(req.rawSid, ownerRow!.id, settings, ip, userAgent);
+    setSessionCookies(res, req, sessionInfo.rawSid, sessionInfo.csrfToken);
 
-  if (nextCount >= MAX_LOGIN_FAILURES) {
-    const lockedUntilMs = now + LOCKOUT_DURATION_MS;
-    loginAttemptsByNik.set(nikKey, {
-      failedCount: nextCount,
-      lockedUntilMs,
-      lastAttemptMs: now,
+    writeAuditLog({
+      userId: ownerRow!.id,
+      nik: ownerRow!.nik,
+      nama: ownerRow!.nama,
+      aksi: 'LOGIN_BERHASIL',
+      modul: 'auth',
+      recordId: ownerRow!.id,
+      detail: 'Login Administrator Utama via OAuth Google terverifikasi.',
+      ipAddress: ip,
+      userAgent,
     });
-    pushSecurityEvent(
-      'ACCOUNT_LOCKED',
-      nikKey,
-      `Akun (${maskNikValue(nikKey)}) dikunci sementara 15 menit setelah ${nextCount}x gagal login.`,
-      ip
+
+    return res.json({
+      ok: true,
+      user: serializePublicUser(ownerRow!),
+      csrfToken: sessionInfo.csrfToken,
+      policy: {
+        minPasswordLength: settings.min_password_length,
+        activationWindowDays: settings.activation_window_days,
+        idleTimeoutMinutes: settings.idle_timeout_minutes,
+        absoluteTimeoutHours: settings.absolute_timeout_hours,
+      },
+    });
+  } catch (err: any) {
+    return res.status(401).json({ ok: false, error: err?.message || 'Verifikasi Google gagal.' });
+  }
+});
+
+app.post(
+  '/api/auth/change-password',
+  requireAuthenticated,
+  requireCsrf,
+  async (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const user = req.sessionUserRow!;
+    const settings = getAuthSettings();
+    const ip = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || null;
+
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : newPassword;
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ ok: false, error: 'Kata sandi saat ini dan kata sandi baru wajib diisi.' });
+    }
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({ ok: false, error: 'Konfirmasi kata sandi baru tidak cocok.' });
+    }
+
+    const curValid = await verifyPassword(currentPassword, user.hash_password);
+    if (!curValid) {
+      return res.status(400).json({ ok: false, error: 'Kata sandi saat ini tidak sesuai.' });
+    }
+
+    const recentHashes = getRecentPasswordHashes(user.id, 5);
+    const policyCheck = await validatePasswordPolicy(newPassword, {
+      nik: user.nik,
+      username: user.username,
+      nama: user.nama,
+      minLength: settings.min_password_length,
+      disallowedHashes: recentHashes,
+    });
+    if (!policyCheck.valid) {
+      return res.status(400).json({
+        ok: false,
+        error: policyCheck.errors[0] || 'Kata sandi baru belum memenuhi kebijakan keamanan.',
+        errors: policyCheck.errors,
+      });
+    }
+
+    const newHash = await hashPassword(newPassword);
+    const nowIso = new Date().toISOString();
+    const db = getAuthDb();
+    db.prepare(`
+      UPDATE users SET
+        hash_password = ?,
+        status = 'aktif',
+        wajib_ganti_password = 0,
+        batas_aktivasi_at = NULL,
+        login_gagal_berturut = 0,
+        terkunci_hingga = NULL,
+        password_changed_at = ?,
+        updated_at = ?
+      WHERE id = ?
+    `).run(newHash, nowIso, nowIso, user.id);
+
+    savePasswordHashHistory(user.id, newHash);
+
+    // Rotate session ID after password change
+    const updatedUser = findUserById(user.id)!;
+    const rotated = rotateSession(req.rawSid, updatedUser.id, settings, ip, userAgent);
+    setSessionCookies(res, req, rotated.rawSid, rotated.csrfToken);
+
+    writeAuditLog({
+      userId: updatedUser.id,
+      nik: updatedUser.nik,
+      nama: updatedUser.nama,
+      aksi: 'GANTI_PASSWORD',
+      modul: 'auth',
+      recordId: updatedUser.id,
+      detail: `Pengguna mengganti kata sandi dan mengaktifkan akun (rotasi sesi dilakukan).`,
+      ipAddress: ip,
+      userAgent,
+    });
+
+    return res.json({
+      ok: true,
+      user: serializePublicUser(updatedUser),
+      csrfToken: rotated.csrfToken,
+    });
+  }
+);
+
+app.post('/api/auth/logout', requireCsrf, (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  if (req.rawSid) {
+    revokeSessionByRawSid(req.rawSid);
+  }
+  if (req.sessionUserRow) {
+    writeAuditLog({
+      userId: req.sessionUserRow.id,
+      nik: req.sessionUserRow.nik,
+      nama: req.sessionUserRow.nama,
+      aksi: 'LOGOUT',
+      modul: 'auth',
+      recordId: req.sessionUserRow.id,
+      detail: 'Pengguna keluar (logout) dan sesi dicabut di server.',
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+  }
+  clearSessionCookies(res, req);
+  res.json({ ok: true });
+});
+
+app.get(
+  '/api/auth/settings',
+  requireActiveAuth,
+  requireRole('admin'),
+  (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    res.json({ ok: true, settings: getAuthSettings() });
+  }
+);
+
+app.put(
+  '/api/auth/settings',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const prev = getAuthSettings();
+    const next = updateAuthSettings(req.body || {}, actor.id);
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'UBAH_PENGATURAN_AUTH',
+      modul: 'auth_settings',
+      recordId: 'default',
+      detail: `Admin memperbarui kebijakan autentikasi: minSandi ${prev.min_password_length}->${next.min_password_length}, aktivasi ${prev.activation_window_days}->${next.activation_window_days} hari, gagalMax ${prev.max_failed_attempts}->${next.max_failed_attempts}, kunci ${prev.lockout_minutes}->${next.lockout_minutes} mnt, idle ${prev.idle_timeout_minutes}->${next.idle_timeout_minutes} mnt, absolut ${prev.absolute_timeout_hours}->${next.absolute_timeout_hours} jam.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, settings: next });
+  }
+);
+
+// =========================================================================
+// PLETON / PERSONNEL ACCOUNT MANAGEMENT (ADMIN-ONLY CRUD)
+// =========================================================================
+
+app.get('/api/staff-directory', requireActiveAuth, (_req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const users = listAllUsers();
+  res.json({ ok: true, staff: users.map(serializeStaffDirectoryUser) });
+});
+
+app.get(
+  '/api/officers',
+  requireActiveAuth,
+  requireRole('admin'),
+  (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const users = listAllUsers();
+    res.json({ ok: true, officers: users.map(serializePublicUser) });
+  }
+);
+
+app.post(
+  '/api/officers',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  async (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const ip = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || null;
+    const settings = getAuthSettings();
+
+    const nama = String(req.body?.nama || '').trim();
+    const pleton = String(req.body?.pleton || 'Pleton Alpha').trim();
+    const jabatan = String(req.body?.jabatan || 'WILDLIFE HAZARD OFFICER').trim();
+    const peran = normalizeRoles(req.body?.peran || req.body?.role, ['petugas']);
+    const jenisPenugasan = normalizeJenisPenugasan(req.body?.jenis_penugasan);
+    const rawNik = req.body?.nik !== undefined ? String(req.body.nik || '').trim() : '';
+    const cleanNik = rawNik ? normalizeNik(rawNik) : '';
+    const nipLaporan = req.body?.nip_laporan ? String(req.body.nip_laporan).trim() : null;
+
+    if (!nama) {
+      return res.status(400).json({ ok: false, error: 'Nama lengkap personel wajib diisi.' });
+    }
+    if (rawNik && cleanNik.length < 4) {
+      return res.status(400).json({ ok: false, error: 'NIK karyawan minimal 4 karakter huruf/angka.' });
+    }
+    if (cleanNik) {
+      const existing = findUserByNik(cleanNik);
+      if (existing) {
+        return res.status(409).json({
+          ok: false,
+          error: `NIK ${cleanNik} sudah terdaftar atas nama ${existing.nama}.`,
+        });
+      }
+    }
+
+    const id = `cgk-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    const batasAktivasiAt = cleanNik
+      ? new Date(Date.now() + settings.activation_window_days * 24 * 60 * 60 * 1000).toISOString()
+      : null;
+    const hash = cleanNik ? await hashPassword(cleanNik) : null;
+    const username = cleanNik ? cleanNik.toLowerCase() : null;
+    const email = username ? `${username}@whu.internal` : null;
+
+    const db = getAuthDb();
+    db.prepare(`
+      INSERT INTO users (
+        id, nik, username, nama, jabatan, pleton, peran_json, jenis_penugasan,
+        nip_laporan, hash_password, status, wajib_ganti_password, batas_aktivasi_at,
+        initial_password_set_at, email, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'belum_aktif', 1, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      cleanNik || null,
+      username,
+      nama,
+      jabatan,
+      pleton,
+      JSON.stringify(peran),
+      jenisPenugasan,
+      nipLaporan,
+      hash,
+      batasAktivasiAt,
+      cleanNik ? nowIso : null,
+      email,
+      nowIso,
+      nowIso
     );
-    return res.status(423).json({
-      ok: false,
-      locked: true,
-      failedCount: nextCount,
-      lockedUntilIso: new Date(lockedUntilMs).toISOString(),
-      retryAfterMinutes: 15,
-      error: `Terlalu banyak percobaan gagal (${MAX_LOGIN_FAILURES}x). Akun terkunci sementara selama 15 menit. Hubungi Administrator jika perlu dibuka lebih cepat.`,
+
+    if (hash) {
+      savePasswordHashHistory(id, hash);
+    }
+
+    const created = findUserById(id)!;
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'AKUN_DIBUAT',
+      modul: 'officers',
+      recordId: id,
+      detail: `Admin membuat akun personel ${nama} (${pleton}, peran: ${peran.join(', ')}, penugasan: ${jenisPenugasan}, status: belum_aktif).`,
+      ipAddress: ip,
+      userAgent,
+    });
+
+    return res.status(201).json({
+      ok: true,
+      officer: serializePublicUser(created),
+      initialPasswordIsNik: Boolean(cleanNik),
     });
   }
+);
 
-  loginAttemptsByNik.set(nikKey, {
-    failedCount: nextCount,
-    lockedUntilMs: 0,
-    lastAttemptMs: now,
-  });
-  pushSecurityEvent(
-    'LOGIN_FAILED',
-    nikKey,
-    `Percobaan login gagal ke-${nextCount} (${maskNikValue(nikKey)}).`,
-    ip
-  );
+app.put(
+  '/api/officers/:id',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  async (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const ip = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || null;
+    const settings = getAuthSettings();
 
-  // Always return generic message without revealing whether NIK exists
-  return res.status(401).json({
-    ok: false,
-    locked: false,
-    failedCount: nextCount,
-    error: 'NIK atau kata sandi salah',
-  });
-});
+    const target = findUserById(req.params.id);
+    if (!target) {
+      return res.status(404).json({ ok: false, error: 'Data personel tidak ditemukan.' });
+    }
 
-// Admin Unlock Endpoint
-app.post('/api/auth/unlock', requireAdminAuth, (req: AuthenticatedRequest, res) => {
-  const ip = getClientIp(req);
-  const nikKey = normalizeNikKey(req.body?.nik);
-  if (!nikKey) {
-    return res.status(400).json({ ok: false, error: 'NIK wajib diisi.' });
+    const nama = req.body?.nama !== undefined ? String(req.body.nama).trim() : target.nama;
+    const pleton = req.body?.pleton !== undefined ? String(req.body.pleton).trim() : target.pleton;
+    const jabatan = req.body?.jabatan !== undefined ? String(req.body.jabatan).trim() : target.jabatan;
+    const nextPeran =
+      req.body?.peran !== undefined || req.body?.role !== undefined
+        ? normalizeRoles(req.body.peran ?? req.body.role, target.peran)
+        : target.peran;
+    const jenisPenugasan =
+      req.body?.jenis_penugasan !== undefined
+        ? normalizeJenisPenugasan(req.body.jenis_penugasan)
+        : target.jenis_penugasan;
+    const nipLaporan =
+      req.body?.nip_laporan !== undefined
+        ? req.body.nip_laporan
+          ? String(req.body.nip_laporan).trim()
+          : null
+        : target.nip_laporan;
+
+    if (!nama) {
+      return res.status(400).json({ ok: false, error: 'Nama lengkap wajib diisi.' });
+    }
+
+    let nextNik = target.nik;
+    let nextUsername = target.username;
+    let nextEmail = target.email;
+    let nextHash = target.hash_password;
+    let nextWajibGanti = target.wajib_ganti_password;
+    let nextBatasAktivasi = target.batas_aktivasi_at;
+    let nextInitialSetAt = target.initial_password_set_at;
+    let nextStatus: ServerAccountStatus = target.status;
+
+    if (req.body?.nik !== undefined) {
+      const requestedNik = normalizeNik(req.body.nik);
+      if (requestedNik) {
+        if (requestedNik.length < 4) {
+          return res.status(400).json({ ok: false, error: 'NIK minimal 4 karakter.' });
+        }
+        const conflict = findUserByNik(requestedNik);
+        if (conflict && conflict.id !== target.id) {
+          return res.status(409).json({
+            ok: false,
+            error: `NIK ${requestedNik} sudah digunakan oleh ${conflict.nama}.`,
+          });
+        }
+        if (requestedNik !== target.nik) {
+          nextNik = requestedNik;
+          nextUsername = requestedNik.toLowerCase();
+          nextEmail = `${nextUsername}@whu.internal`;
+          // Provision initial password = NIK if account has no password yet
+          if (!target.hash_password) {
+            nextHash = await hashPassword(requestedNik);
+            savePasswordHashHistory(target.id, nextHash);
+            nextStatus = 'belum_aktif';
+            nextWajibGanti = true;
+            nextInitialSetAt = new Date().toISOString();
+            nextBatasAktivasi = new Date(
+              Date.now() + settings.activation_window_days * 24 * 60 * 60 * 1000
+            ).toISOString();
+          }
+        }
+      }
+    }
+
+    if (req.body?.status !== undefined || req.body?.accountStatus !== undefined) {
+      const reqStatus = String(req.body.status || req.body.accountStatus) as ServerAccountStatus;
+      if (reqStatus === 'nonaktif') {
+        nextStatus = 'nonaktif';
+      } else if (reqStatus === 'aktif' || reqStatus === 'belum_aktif') {
+        nextStatus = nextWajibGanti ? 'belum_aktif' : 'aktif';
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const db = getAuthDb();
+    db.prepare(`
+      UPDATE users SET
+        nik = ?, username = ?, email = ?, nama = ?, jabatan = ?, pleton = ?,
+        peran_json = ?, jenis_penugasan = ?, nip_laporan = ?,
+        hash_password = ?, status = ?, wajib_ganti_password = ?,
+        batas_aktivasi_at = ?, initial_password_set_at = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      nextNik,
+      nextUsername,
+      nextEmail,
+      nama,
+      jabatan,
+      pleton,
+      JSON.stringify(nextPeran),
+      jenisPenugasan,
+      nipLaporan,
+      nextHash,
+      nextStatus,
+      nextWajibGanti ? 1 : 0,
+      nextBatasAktivasi,
+      nextInitialSetAt,
+      nowIso,
+      target.id
+    );
+
+    if (nextStatus === 'nonaktif') {
+      revokeAllUserSessions(target.id);
+    }
+
+    const oldRolesStr = [...target.peran].sort().join(',');
+    const newRolesStr = [...nextPeran].sort().join(',');
+    if (oldRolesStr !== newRolesStr) {
+      writeAuditLog({
+        userId: actor.id,
+        nik: target.nik,
+        nama: target.nama,
+        aksi: 'UBAH_PERAN',
+        modul: 'officers',
+        recordId: target.id,
+        detail: `Admin mengubah peran ${nama}: [${target.peran.join(', ')}] -> [${nextPeran.join(', ')}].`,
+        ipAddress: ip,
+        userAgent,
+      });
+    }
+
+    if (target.status !== nextStatus) {
+      writeAuditLog({
+        userId: actor.id,
+        nik: target.nik,
+        nama: target.nama,
+        aksi: nextStatus === 'nonaktif' ? 'AKUN_DINONAKTIFKAN' : 'AKUN_DIAKTIFKAN',
+        modul: 'officers',
+        recordId: target.id,
+        detail: `Admin mengubah status akun ${nama}: ${target.status} -> ${nextStatus}.`,
+        ipAddress: ip,
+        userAgent,
+      });
+    }
+
+    const updated = findUserById(target.id)!;
+    res.json({ ok: true, officer: serializePublicUser(updated) });
   }
-  loginAttemptsByNik.delete(nikKey);
-  pushSecurityEvent(
-    'ACCOUNT_UNLOCKED',
-    nikKey,
-    `Administrator membuka kunci sementara akun (${maskNikValue(nikKey)}).`,
-    ip
-  );
-  return res.json({ ok: true, message: 'Kunci sementara akun berhasil dibuka.' });
+);
+
+app.post(
+  '/api/officers/:id/reset-password',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  async (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const target = findUserById(req.params.id);
+    if (!target) {
+      return res.status(404).json({ ok: false, error: 'Data personel tidak ditemukan.' });
+    }
+    if (!target.nik) {
+      return res.status(400).json({
+        ok: false,
+        error: 'NIK personel belum terisi ([VERIFIKASI]). Isi NIK terlebih dahulu sebelum reset kata sandi.',
+      });
+    }
+
+    const settings = getAuthSettings();
+    const nowIso = new Date().toISOString();
+    const newBatasAt = new Date(
+      Date.now() + settings.activation_window_days * 24 * 60 * 60 * 1000
+    ).toISOString();
+    const resetHash = await hashPassword(target.nik);
+
+    const db = getAuthDb();
+    db.prepare(`
+      UPDATE users SET
+        hash_password = ?,
+        status = 'belum_aktif',
+        wajib_ganti_password = 1,
+        batas_aktivasi_at = ?,
+        initial_password_set_at = ?,
+        login_gagal_berturut = 0,
+        terkunci_hingga = NULL,
+        updated_at = ?
+      WHERE id = ?
+    `).run(resetHash, newBatasAt, nowIso, nowIso, target.id);
+
+    savePasswordHashHistory(target.id, resetHash);
+    revokeAllUserSessions(target.id);
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: target.nik,
+      nama: target.nama,
+      aksi: 'RESET_PASSWORD',
+      modul: 'officers',
+      recordId: target.id,
+      detail: `Admin mereset kata sandi ${target.nama} kembali ke password awal = NIK (wajib ganti dalam ${settings.activation_window_days} hari; seluruh sesi aktif dicabut).`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    const updated = findUserById(target.id)!;
+    res.json({
+      ok: true,
+      officer: serializePublicUser(updated),
+      message: `Kata sandi ${target.nama} direset kembali ke NIK karyawan dan sesi aktifnya dicabut.`,
+    });
+  }
+);
+
+app.post(
+  '/api/officers/:id/unlock',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const target = findUserById(req.params.id);
+    if (!target) {
+      return res.status(404).json({ ok: false, error: 'Data personel tidak ditemukan.' });
+    }
+
+    const restoredStatus: ServerAccountStatus = target.wajib_ganti_password ? 'belum_aktif' : 'aktif';
+    const nowIso = new Date().toISOString();
+    const db = getAuthDb();
+    db.prepare(`
+      UPDATE users SET
+        status = ?,
+        login_gagal_berturut = 0,
+        terkunci_hingga = NULL,
+        updated_at = ?
+      WHERE id = ?
+    `).run(restoredStatus, nowIso, target.id);
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: target.nik,
+      nama: target.nama,
+      aksi: 'BUKA_KUNCI',
+      modul: 'officers',
+      recordId: target.id,
+      detail: `Admin membuka kunci akun ${target.nama} (status dipulihkan ke ${restoredStatus}).`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    const updated = findUserById(target.id)!;
+    res.json({ ok: true, officer: serializePublicUser(updated), message: 'Kunci sementara akun berhasil dibuka.' });
+  }
+);
+
+app.post(
+  '/api/auth/unlock',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const idParam = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    const nikParam = normalizeNik(req.body?.nik);
+    const target = idParam ? findUserById(idParam) : nikParam ? findUserByNik(nikParam) : null;
+    if (!target) {
+      return res.status(404).json({ ok: false, error: 'Akun tidak ditemukan.' });
+    }
+    const restoredStatus: ServerAccountStatus = target.wajib_ganti_password ? 'belum_aktif' : 'aktif';
+    const nowIso = new Date().toISOString();
+    getAuthDb()
+      .prepare(`UPDATE users SET status = ?, login_gagal_berturut = 0, terkunci_hingga = NULL, updated_at = ? WHERE id = ?`)
+      .run(restoredStatus, nowIso, target.id);
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: target.nik,
+      nama: target.nama,
+      aksi: 'BUKA_KUNCI',
+      modul: 'officers',
+      recordId: target.id,
+      detail: `Admin membuka kunci akun ${target.nama}.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, officer: serializePublicUser(findUserById(target.id)!), message: 'Kunci sementara akun berhasil dibuka.' });
+  }
+);
+
+app.delete(
+  '/api/officers/:id',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const target = findUserById(req.params.id);
+    if (!target) {
+      return res.status(404).json({ ok: false, error: 'Personel tidak ditemukan.' });
+    }
+    if (target.id === actor.id) {
+      return res.status(400).json({ ok: false, error: 'Anda tidak dapat menonaktifkan akun Anda sendiri.' });
+    }
+
+    revokeAllUserSessions(target.id);
+    const nowIso = new Date().toISOString();
+    getAuthDb().prepare(`UPDATE users SET status = 'nonaktif', updated_at = ? WHERE id = ?`).run(nowIso, target.id);
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: target.nik,
+      nama: target.nama,
+      aksi: 'AKUN_DINONAKTIFKAN',
+      modul: 'officers',
+      recordId: target.id,
+      detail: `Admin menonaktifkan & mencabut akses personel ${target.nama}.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, officer: serializePublicUser(findUserById(target.id)!) });
+  }
+);
+
+app.post(
+  '/api/officers/import',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  async (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const settings = getAuthSettings();
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    let created = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+
+    const nowIso = new Date().toISOString();
+    const batasAt = new Date(
+      Date.now() + settings.activation_window_days * 24 * 60 * 60 * 1000
+    ).toISOString();
+    const db = getAuthDb();
+
+    for (const r of rows) {
+      const cleanNik = normalizeNik(r?.nik);
+      const nama = String(r?.nama || '').trim();
+      if (!cleanNik || cleanNik.length < 4 || !nama) {
+        skipped++;
+        errors.push(`Baris dilewati: NIK (${cleanNik || '-'}) atau Nama tidak valid.`);
+        continue;
+      }
+      if (findUserByNik(cleanNik)) {
+        skipped++;
+        errors.push(`NIK ${cleanNik} (${nama}): dilewati karena sudah terdaftar.`);
+        continue;
+      }
+      const id = `cgk-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      const peran = normalizeRoles(r?.peran || r?.role, ['petugas']);
+      const pleton = String(r?.pleton || 'Pleton Alpha').trim();
+      const jabatan = String(r?.jabatan || 'WILDLIFE HAZARD OFFICER').trim();
+      const jenisPenugasan = normalizeJenisPenugasan(r?.jenis_penugasan);
+      const hash = await hashPassword(cleanNik);
+      const username = cleanNik.toLowerCase();
+
+      db.prepare(`
+        INSERT INTO users (
+          id, nik, username, nama, jabatan, pleton, peran_json, jenis_penugasan,
+          hash_password, status, wajib_ganti_password, batas_aktivasi_at,
+          initial_password_set_at, email, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'belum_aktif', 1, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        cleanNik,
+        username,
+        nama,
+        jabatan,
+        pleton,
+        JSON.stringify(peran),
+        jenisPenugasan,
+        hash,
+        batasAt,
+        nowIso,
+        `${username}@whu.internal`,
+        nowIso,
+        nowIso
+      );
+      savePasswordHashHistory(id, hash);
+      created++;
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'AKUN_DIBUAT',
+      modul: 'officers_import',
+      recordId: `import-${Date.now()}`,
+      detail: `Import pleton: ${created} akun dibuat, ${skipped} dilewati.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, created, skipped, errors, total: rows.length });
+  }
+);
+
+// =========================================================================
+// FASE 2: PLETON, ROSTER, JADWAL DINAS & PENENTUAN DINAS AKTIF (WIB)
+// =========================================================================
+
+const VALID_SHIFT_PLETON_NAMES = [
+  'Pleton Alpha',
+  'Pleton Bravo',
+  'Pleton Charlie',
+  'Pleton Delta',
+];
+const VALID_ALL_PLETON_NAMES = [...VALID_SHIFT_PLETON_NAMES, 'Office Hour'];
+const VALID_PENUGASAN_TYPES: ServerTipePenugasanHarian[] = [
+  'DINAMIS_TUGAS',
+  'BKO_TAMBAHAN',
+  'TUKAR_JAGA',
+  'IZIN_LEPAS',
+];
+
+function buildMonthDateBounds(monthParam?: string, fromParam?: string, toParam?: string) {
+  const wibNow = getWibPartsFull(new Date());
+  if (fromParam && toParam && isValidIsoDate(fromParam) && isValidIsoDate(toParam)) {
+    return {
+      month: fromParam.slice(0, 7),
+      from: fromParam <= toParam ? fromParam : toParam,
+      to: fromParam <= toParam ? toParam : fromParam,
+    };
+  }
+  const cleanMonth =
+    monthParam && /^\d{4}-(0[1-9]|1[0-2])$/.test(monthParam.trim())
+      ? monthParam.trim()
+      : wibNow.dateWib.slice(0, 7);
+  const [y, m] = cleanMonth.split('-').map(Number);
+  const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return {
+    month: cleanMonth,
+    from: `${cleanMonth}-01`,
+    to: `${cleanMonth}-${String(daysInMonth).padStart(2, '0')}`,
+  };
+}
+
+app.get('/api/pletons', requireActiveAuth, (_req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const pletons = listPletons();
+  const members = listAllUsers()
+    .filter((u) => u.status !== 'nonaktif')
+    .map(serializeStaffDirectoryUser);
+  res.json({ ok: true, pletons, members });
 });
 
-// Admin-only security audit events endpoint
-app.get('/api/auth/security-events', requireAdminAuth, (_req: AuthenticatedRequest, res) => {
-  res.json({ ok: true, events: securityEvents });
+app.get('/api/dinas/aktif', requireActiveAuth, (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const dinas = computeDinasAktif(req.sessionUserRow!, new Date());
+  res.json({ ok: true, dinas });
 });
 
-// Session verification endpoint
-app.get('/api/auth/session-verify', requireActiveAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/roster/config', requireActiveAuth, (_req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  res.json({ ok: true, config: getRosterConfig() });
+});
+
+app.put(
+  '/api/roster/config',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const body = req.body || {};
+
+    if (body.mode !== undefined && !['manual', 'siklus_1p1m2l', 'siklus_2p2m4l'].includes(body.mode)) {
+      return res.status(400).json({ ok: false, error: 'Mode roster tidak valid.' });
+    }
+    if (body.anchor_date !== undefined && body.anchor_date !== null && body.anchor_date !== '' && !isValidIsoDate(body.anchor_date)) {
+      return res.status(400).json({ ok: false, error: 'Format tanggal acuan (anchor_date) harus YYYY-MM-DD.' });
+    }
+    const timeFields = [
+      'jam_pagi_mulai',
+      'jam_pagi_selesai',
+      'jam_malam_mulai',
+      'jam_malam_selesai',
+      'office_hour_mulai',
+      'office_hour_selesai',
+    ];
+    for (const f of timeFields) {
+      if (body[f] !== undefined && !isValidHhMm(body[f])) {
+        return res.status(400).json({ ok: false, error: `Format jam ${f} harus HH:MM (24 jam).` });
+      }
+    }
+    if (body.pleton_order !== undefined) {
+      if (
+        !Array.isArray(body.pleton_order) ||
+        body.pleton_order.some((p: unknown) => !VALID_SHIFT_PLETON_NAMES.includes(String(p)))
+      ) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Urutan pleton harus berisi regu shift valid (Pleton Alpha s/d Pleton Delta).',
+        });
+      }
+    }
+
+    const prev = getRosterConfig();
+    const next = updateRosterConfig(
+      {
+        mode: body.mode as ServerRosterMode | undefined,
+        auto_resolve: typeof body.auto_resolve === 'boolean' ? body.auto_resolve : undefined,
+        anchor_date: body.anchor_date === '' ? null : body.anchor_date,
+        pleton_order: body.pleton_order,
+        jam_pagi_mulai: body.jam_pagi_mulai,
+        jam_pagi_selesai: body.jam_pagi_selesai,
+        jam_malam_mulai: body.jam_malam_mulai,
+        jam_malam_selesai: body.jam_malam_selesai,
+        office_hour_mulai: body.office_hour_mulai,
+        office_hour_selesai: body.office_hour_selesai,
+        status_verifikasi: body.status_verifikasi,
+        catatan: body.catatan,
+      },
+      actor.id
+    );
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'UBAH_ROSTER_CONFIG',
+      modul: 'roster_config',
+      recordId: 'default',
+      detail: `Admin mengubah konfigurasi roster: mode ${prev.mode}->${next.mode}, autoResolve ${prev.auto_resolve}->${next.auto_resolve}, anchor ${next.anchor_date || '-'}, jam Pagi ${next.jam_pagi_mulai}-${next.jam_pagi_selesai}.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, config: next });
+  }
+);
+
+app.get('/api/jadwal-dinas', requireActiveAuth, (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const monthQ = typeof req.query.month === 'string' ? req.query.month : undefined;
+  const fromQ = typeof req.query.from === 'string' ? req.query.from : undefined;
+  const toQ = typeof req.query.to === 'string' ? req.query.to : undefined;
+  const { month, from, to } = buildMonthDateBounds(monthQ, fromQ, toQ);
+
+  const cfg = getRosterConfig();
+  const { entries, penugasan } = queryJadwalDinasRange(from, to);
+
+  const entryMap = new Map<string, (typeof entries)[number]>();
+  for (const e of entries) {
+    entryMap.set(`${e.tanggal_dinas}__${e.shift_dinas}`, e);
+  }
+
+  const computedPreview: Array<{
+    tanggal_dinas: string;
+    shift_dinas: ServerShiftDinas;
+    pleton: string | null;
+    statusJadwal: 'terjadwal' | 'pola_usulan' | 'belum_diisi';
+    entryId: string | null;
+    sumber: string | null;
+    catatan: string | null;
+  }> = [];
+
+  let cursor = from;
+  let guard = 0;
+  while (cursor <= to && guard < 62) {
+    guard++;
+    for (const shift of ['Dinas Pagi', 'Dinas Malam'] as ServerShiftDinas[]) {
+      const explicit = entryMap.get(`${cursor}__${shift}`);
+      if (explicit && explicit.status !== 'dibatalkan') {
+        computedPreview.push({
+          tanggal_dinas: cursor,
+          shift_dinas: shift,
+          pleton: explicit.pleton,
+          statusJadwal: explicit.sumber === 'generator_usulan' ? 'pola_usulan' : 'terjadwal',
+          entryId: explicit.id,
+          sumber: explicit.sumber,
+          catatan: explicit.catatan,
+        });
+      } else if (cfg.auto_resolve && cfg.anchor_date && cfg.mode !== 'manual') {
+        const patternPleton = resolvePatternPleton(cursor, shift, cfg);
+        computedPreview.push({
+          tanggal_dinas: cursor,
+          shift_dinas: shift,
+          pleton: patternPleton,
+          statusJadwal: patternPleton ? 'pola_usulan' : 'belum_diisi',
+          entryId: null,
+          sumber: patternPleton ? 'pola_usulan' : null,
+          catatan: patternPleton ? `Pola ${cfg.mode} (USULAN)` : null,
+        });
+      } else {
+        computedPreview.push({
+          tanggal_dinas: cursor,
+          shift_dinas: shift,
+          pleton: null,
+          statusJadwal: 'belum_diisi',
+          entryId: null,
+          sumber: null,
+          catatan: null,
+        });
+      }
+    }
+    const nextMs = Date.parse(`${cursor}T12:00:00+07:00`) + 24 * 60 * 60 * 1000;
+    cursor = getWibPartsFull(new Date(nextMs)).dateWib;
+  }
+
+  res.json({
+    ok: true,
+    month,
+    from,
+    to,
+    config: cfg,
+    entries,
+    penugasan,
+    computedPreview,
+  });
+});
+
+app.put(
+  '/api/jadwal-dinas',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const tanggal = String(req.body?.tanggal_dinas || '').trim();
+    const shift = String(req.body?.shift_dinas || '').trim() as ServerShiftDinas;
+    const pleton = String(req.body?.pleton || '').trim();
+    const catatan = req.body?.catatan ? String(req.body.catatan).trim().slice(0, 300) : null;
+
+    if (!isValidIsoDate(tanggal)) {
+      return res.status(400).json({ ok: false, error: 'Format tanggal_dinas harus YYYY-MM-DD.' });
+    }
+    if (shift !== 'Dinas Pagi' && shift !== 'Dinas Malam') {
+      return res.status(400).json({ ok: false, error: 'shift_dinas harus "Dinas Pagi" atau "Dinas Malam".' });
+    }
+    if (!VALID_SHIFT_PLETON_NAMES.includes(pleton)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Pleton shift harus salah satu dari Pleton Alpha, Bravo, Charlie, atau Delta.',
+      });
+    }
+
+    const entry = upsertJadwalDinas({
+      tanggal_dinas: tanggal,
+      shift_dinas: shift,
+      pleton,
+      sumber: 'manual',
+      catatan,
+      actorId: actor.id,
+    });
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'ATUR_JADWAL_DINAS',
+      modul: 'jadwal_dinas',
+      recordId: entry.id,
+      detail: `Admin menetapkan ${pleton} bertugas pada ${tanggal} (${shift}).`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, entry });
+  }
+);
+
+app.delete(
+  '/api/jadwal-dinas/:id',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const deleted = deleteJadwalDinasById(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ ok: false, error: 'Slot jadwal dinas tidak ditemukan.' });
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'HAPUS_JADWAL_DINAS',
+      modul: 'jadwal_dinas',
+      recordId: deleted.id,
+      detail: `Admin menghapus penetapan jadwal ${deleted.pleton} pada ${deleted.tanggal_dinas} (${deleted.shift_dinas}).`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, deleted });
+  }
+);
+
+app.post(
+  '/api/jadwal-dinas/generate',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const cfg = getRosterConfig();
+    const month = String(req.body?.month || '').trim();
+    const mode = String(req.body?.mode || cfg.mode).trim() as ServerRosterMode;
+    const anchorDate = String(req.body?.anchorDate || cfg.anchor_date || '').trim();
+    const overwrite = Boolean(req.body?.overwrite);
+    const pletonOrder =
+      Array.isArray(req.body?.pletonOrder) &&
+      req.body.pletonOrder.length > 0 &&
+      req.body.pletonOrder.every((p: unknown) => VALID_SHIFT_PLETON_NAMES.includes(String(p)))
+        ? (req.body.pletonOrder as string[])
+        : cfg.pleton_order;
+
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      return res.status(400).json({ ok: false, error: 'Format bulan harus YYYY-MM.' });
+    }
+    if (mode !== 'siklus_1p1m2l' && mode !== 'siklus_2p2m4l') {
+      return res.status(400).json({
+        ok: false,
+        error: 'Pilih pola siklus usulan (siklus_1p1m2l atau siklus_2p2m4l) sebelum generate jadwal.',
+      });
+    }
+    if (!isValidIsoDate(anchorDate)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Tanggal acuan (anchorDate) wajib diisi dengan format YYYY-MM-DD.',
+      });
+    }
+
+    const summary = generateMonthlyScheduleFromPattern({
+      month,
+      mode,
+      anchorDate,
+      pletonOrder,
+      overwrite,
+      actorId: actor.id,
+    });
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'GENERATE_JADWAL_DINAS',
+      modul: 'jadwal_dinas',
+      recordId: month,
+      detail: `Admin membuat jadwal bulan ${month} dari pola usulan ${mode} (acuan ${anchorDate}, overwrite=${overwrite}): ${summary.created} baru, ${summary.updated} diperbarui, ${summary.skipped} dilewati.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, summary });
+  }
+);
+
+app.post(
+  '/api/penugasan-harian',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const tanggal = String(req.body?.tanggal_dinas || '').trim();
+    const shift = String(req.body?.shift_dinas || '').trim() as ServerShiftDinas | 'Office Hour';
+    const userId = String(req.body?.user_id || '').trim();
+    const pletonTugas = String(req.body?.pleton_tugas || '').trim();
+    const tipePenugasan = String(req.body?.tipe_penugasan || '').trim() as ServerTipePenugasanHarian;
+    const catatan = req.body?.catatan ? String(req.body.catatan).trim().slice(0, 300) : null;
+
+    if (!isValidIsoDate(tanggal)) {
+      return res.status(400).json({ ok: false, error: 'Format tanggal_dinas harus YYYY-MM-DD.' });
+    }
+    if (shift !== 'Dinas Pagi' && shift !== 'Dinas Malam' && shift !== 'Office Hour') {
+      return res.status(400).json({ ok: false, error: 'shift_dinas tidak valid.' });
+    }
+    if (!VALID_ALL_PLETON_NAMES.includes(pletonTugas)) {
+      return res.status(400).json({ ok: false, error: 'pleton_tugas tidak valid.' });
+    }
+    if (!VALID_PENUGASAN_TYPES.includes(tipePenugasan)) {
+      return res.status(400).json({ ok: false, error: 'tipe_penugasan tidak valid.' });
+    }
+    const targetUser = findUserById(userId);
+    if (!targetUser || targetUser.status === 'nonaktif') {
+      return res.status(404).json({ ok: false, error: 'Personel tidak ditemukan atau nonaktif.' });
+    }
+
+    const row = upsertPenugasanHarian({
+      tanggal_dinas: tanggal,
+      shift_dinas: shift,
+      user_id: userId,
+      pleton_tugas: pletonTugas,
+      tipe_penugasan: tipePenugasan,
+      catatan,
+      actorId: actor.id,
+    });
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'ATUR_PENUGASAN_DINAS',
+      modul: 'penugasan_harian',
+      recordId: row.id,
+      detail: `Admin mengatur penugasan ${targetUser.nama}: ${tipePenugasan} pada ${tanggal} (${shift}) -> ${pletonTugas}.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.status(201).json({
+      ok: true,
+      penugasan: {
+        ...row,
+        nama: targetUser.nama,
+        pleton_asal: targetUser.pleton,
+        jabatan: targetUser.jabatan,
+        peran: targetUser.peran,
+      },
+    });
+  }
+);
+
+app.delete(
+  '/api/penugasan-harian/:id',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const deleted = deletePenugasanHarianById(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ ok: false, error: 'Penugasan harian tidak ditemukan.' });
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'HAPUS_PENUGASAN_DINAS',
+      modul: 'penugasan_harian',
+      recordId: deleted.id,
+      detail: `Admin menghapus penugasan harian ${deleted.user_id} (${deleted.tipe_penugasan}) pada ${deleted.tanggal_dinas} (${deleted.shift_dinas}).`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, deleted });
+  }
+);
+
+// Official Reports (WOR / WSR / WHR): Server-enforced CRUD, atomic monthly numbering & RBAC
+app.get(
+  '/api/reports',
+  requireActiveAuth,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const reports = listOfficialReportsForActorServer(req.sessionUserRow!);
+    res.json({ ok: true, reports });
+  }
+);
+
+app.post(
+  '/api/reports',
+  requireActiveAuth,
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const ip = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || null;
+
+    const result = createOfficialReportServer(
+      {
+        reportType: req.body?.reportType,
+        activityDate: typeof req.body?.activityDate === 'string' ? req.body.activityDate : undefined,
+        pleton: typeof req.body?.pleton === 'string' ? req.body.pleton : undefined,
+        zoneConfigVersion: typeof req.body?.zoneConfigVersion === 'string' ? req.body.zoneConfigVersion : undefined,
+        worData: req.body?.worData,
+        wsrData: req.body?.wsrData,
+        whrData: req.body?.whrData,
+      },
+      actor
+    );
+
+    if ('error' in result) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'BUAT_LAPORAN_RESMI',
+      modul: 'official_reports',
+      recordId: result.report.id,
+      detail: `Membuat ${result.report.reportType} (${result.report.documentNumber}) berstatus ${result.report.status}.`,
+      ipAddress: ip,
+      userAgent,
+    });
+
+    res.status(201).json({ ok: true, report: result.report });
+  }
+);
+
+app.put(
+  '/api/reports/:id',
+  requireActiveAuth,
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const ip = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || null;
+    const id = String(req.params.id || '').trim();
+
+    const result = updateOfficialReportServer(id, req.body, actor);
+    if ('error' in result) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: req.body?.revisionReason ? 'REVISI_LAPORAN_RESMI' : 'SIMPAN_LAPORAN_RESMI',
+      modul: 'official_reports',
+      recordId: result.report.id,
+      detail: `Memperbarui ${result.report.documentNumber} (status: ${result.report.status}${
+        req.body?.revisionReason ? `, alasan revisi: ${String(req.body.revisionReason).trim()}` : ''
+      }).`,
+      ipAddress: ip,
+      userAgent,
+    });
+
+    res.json({ ok: true, report: result.report });
+  }
+);
+
+app.delete(
+  '/api/reports/:id',
+  requireActiveAuth,
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const ip = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || null;
+    const id = String(req.params.id || '').trim();
+
+    const result = deleteOfficialReportServer(id, actor);
+    if ('error' in result) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'HAPUS_LAPORAN_RESMI',
+      modul: 'official_reports',
+      recordId: id,
+      detail: `Menghapus dokumen ${result.deleted.documentNumber}.`,
+      ipAddress: ip,
+      userAgent,
+    });
+
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/reports/:id/correct-patrol-time',
+  requireActiveAuth,
+  requireRole('department_head', 'admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const id = String(req.params.id || '').trim();
+    const result = correctPatrolTimeServer(
+      id,
+      {
+        tanggalPatroli: typeof req.body?.tanggalPatroli === 'string' ? req.body.tanggalPatroli : undefined,
+        waktuPatroliMulai: typeof req.body?.waktuPatroliMulai === 'string' ? req.body.waktuPatroliMulai : undefined,
+        waktuPatroliSelesai: typeof req.body?.waktuPatroliSelesai === 'string' ? req.body.waktuPatroliSelesai : undefined,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      },
+      actor
+    );
+    if ('error' in result) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'KOREKSI_WAKTU_PATROLI',
+      modul: 'official_reports',
+      recordId: id,
+      detail: `Koreksi waktu patroli ${result.report.documentNumber}: ${result.report.worData?.waktuPatroliMulai}–${result.report.worData?.waktuPatroliSelesai} WIB (${result.report.worData?.durasiPatroliMenit} mnt). Alasan: ${String(req.body?.reason || '').trim()}`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+
+    res.json({ ok: true, report: result.report });
+  }
+);
+
+// Server-enforced report verification endpoint: ONLY Department Head may verify
+// Admin without 'department_head' role is strictly rejected (403)
+app.post(
+  '/api/reports/verify',
+  requireActiveAuth,
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const ip = getClientIp(req);
+    const userAgent = req.headers['user-agent'] || null;
+    const reportId = String(req.body?.reportId || '').trim();
+
+    // Check legacy payload-only anti-same-NIP if report isn't stored by ID yet
+    if (!actor.peran.includes('department_head')) {
+      writeAuditLog({
+        userId: actor.id,
+        nik: actor.nik,
+        nama: actor.nama,
+        aksi: 'VERIFIKASI_DITOLAK',
+        modul: 'official_reports',
+        recordId: reportId,
+        detail: `Upaya verifikasi ditolak: ${actor.nama} (${actor.peran.join(', ')}) bukan Department Head.`,
+        ipAddress: ip,
+        userAgent,
+      });
+      return res.status(403).json({
+        ok: false,
+        error:
+          'Akses ditolak: Hanya Department Head yang berwenang memverifikasi laporan resmi. Administrator tidak dapat memverifikasi laporan.',
+      });
+    }
+
+    const pelaporUid = String(req.body?.pelaporUid || '').trim();
+    const pelaporNip = normalizeNik(req.body?.pelaporNip);
+    const verifierNip = normalizeNik(actor.nip_laporan || actor.nik);
+    if ((pelaporUid && pelaporUid === actor.id) || (pelaporNip && verifierNip && pelaporNip === verifierNip)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Ditolak: Satu NIP/akun tidak boleh menjadi Pelapor sekaligus Verifikator pada satu dokumen.',
+      });
+    }
+
+    const result = verifyOfficialReportInDbServer(reportId, actor);
+    if ('error' in result) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'VERIFIKASI_LAPORAN',
+      modul: 'official_reports',
+      recordId: reportId,
+      detail: `Department Head (${actor.nama}) memverifikasi dokumen ${result.report?.documentNumber || req.body?.documentNumber || reportId || '-'}.`,
+      ipAddress: ip,
+      userAgent,
+    });
+
+    res.json({
+      ok: true,
+      verifikator: result.verifikator,
+      report: result.report,
+    });
+  }
+);
+
+// Master Burung BAB 2 (Read-only for officers, Admin-only mutations)
+app.get(
+  '/api/master-burung',
+  requireActiveAuth,
+  (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const items = listMasterBurungBab2Server();
+    res.json({ ok: true, items });
+  }
+);
+
+app.post(
+  '/api/master-burung/import-seed',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const items = importMasterBurungBab2SeedServer(actor.nama);
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'IMPOR_MASTER_BAB2',
+      modul: 'master_burung_bab2',
+      recordId: 'BAB2_60',
+      detail: `Admin menyinkronkan ${items.length} jenis burung Master BAB 2.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+    res.json({ ok: true, count: items.length, items });
+  }
+);
+
+app.put(
+  '/api/master-burung/:kode',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const kode = String(req.params.kode || '').trim().toUpperCase();
+    const updated = updateMasterBurungBab2ItemServer(kode, req.body || {}, actor.nama);
+    if (!updated) {
+      return res.status(404).json({ ok: false, error: `Spesies kode ${kode} tidak ditemukan.` });
+    }
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'UBAH_MASTER_BAB2',
+      modul: 'master_burung_bab2',
+      recordId: kode,
+      detail: `Mengubah status aktif=${updated.aktif} untuk ${updated.kode} (${updated.nama_lokal}).`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+    res.json({ ok: true, item: updated });
+  }
+);
+
+// Custom Species Review Queue ("Lainnya" submitted by officers -> Admin review)
+app.get(
+  '/api/custom-species-reviews',
+  requireActiveAuth,
+  (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    res.json({ ok: true, items: listCustomSpeciesReviewsServer() });
+  }
+);
+
+app.post(
+  '/api/custom-species-reviews',
+  requireActiveAuth,
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const namaInput = String(req.body?.namaInput || '').trim();
+    const reportId = String(req.body?.reportId || '').trim();
+    const documentNumber = String(req.body?.documentNumber || '').trim();
+    const reportType = String(req.body?.reportType || 'WOR') as 'WOR' | 'WSR' | 'WHR';
+    if (!namaInput) {
+      return res.status(400).json({ ok: false, error: 'Nama spesies manual wajib diisi.' });
+    }
+    const item = createCustomSpeciesReviewServer(
+      { namaInput, reportId, documentNumber, reportType },
+      actor
+    );
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'USUL_SPESIES_BARU',
+      modul: 'custom_species_reviews',
+      recordId: item.id,
+      detail: `Mengajukan review spesies "${item.namaInput}" pada ${documentNumber || reportId}.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+    res.status(201).json({ ok: true, item });
+  }
+);
+
+app.put(
+  '/api/custom-species-reviews/:id',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const id = String(req.params.id || '').trim();
+    const statusReview = req.body?.statusReview === 'Ditolak' ? 'Ditolak' : 'Disetujui';
+    const catatanAdmin = typeof req.body?.catatanAdmin === 'string' ? req.body.catatanAdmin : undefined;
+    const item = reviewCustomSpeciesServer(id, statusReview, catatanAdmin, actor.nama);
+    if (!item) {
+      return res.status(404).json({ ok: false, error: 'Usulan spesies tidak ditemukan.' });
+    }
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'REVIEW_SPESIES_BARU',
+      modul: 'custom_species_reviews',
+      recordId: item.id,
+      detail: `Admin menandai spesies "${item.namaInput}" sebagai ${statusReview}.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+    res.json({ ok: true, item });
+  }
+);
+
+// Official Report Parameter Settings
+app.get(
+  '/api/official-report-settings',
+  requireActiveAuth,
+  (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    res.json({ ok: true, settings: getOfficialReportSettingsServer() });
+  }
+);
+
+app.put(
+  '/api/official-report-settings',
+  requireActiveAuth,
+  requireRole('admin'),
+  requireCsrf,
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const actor = req.sessionUserRow!;
+    const settings = updateOfficialReportSettingsServer(
+      {
+        weatherExpiryMinutes: req.body?.weatherExpiryMinutes,
+        worPeriodicIntervalMinutes: req.body?.worPeriodicIntervalMinutes,
+      },
+      actor.nama
+    );
+    writeAuditLog({
+      userId: actor.id,
+      nik: actor.nik,
+      nama: actor.nama,
+      aksi: 'UBAH_ATURAN_LAPORAN',
+      modul: 'official_report_settings',
+      recordId: 'default',
+      detail: `Mengubah parameter cuaca=${settings.weatherExpiryMinutes}m, interval WOR=${settings.worPeriodicIntervalMinutes}m.`,
+      ipAddress: getClientIp(req),
+      userAgent: req.headers['user-agent'] || null,
+    });
+    res.json({ ok: true, settings });
+  }
+);
+
+// Admin-only append-only audit log endpoints & protected CSV export
+app.get(
+  '/api/audit-logs',
+  requireActiveAuth,
+  requireRole('admin'),
+  (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const aksi = typeof req.query.aksi === 'string' ? req.query.aksi : undefined;
+    const modul = typeof req.query.modul === 'string' ? req.query.modul : undefined;
+    const limit = Number(req.query.limit) || 500;
+    const logs = queryAuditLogs({ aksi, modul, limit });
+    res.json({ ok: true, logs });
+  }
+);
+
+app.get(
+  '/api/audit-logs/export',
+  requireActiveAuth,
+  requireRole('admin'),
+  (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const logs = queryAuditLogs({ limit: 2000 });
+    const escapeCsv = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      'ID',
+      'Waktu WIB',
+      'Timestamp ISO',
+      'Aksi',
+      'Modul',
+      'ID Record',
+      'NIK (Masked)',
+      'Nama Aktor',
+      'Detail',
+      'IP Address',
+    ];
+    const lines = logs.map((l) =>
+      [
+        escapeCsv(l.id),
+        escapeCsv(l.waktu_wib),
+        escapeCsv(l.timestamp_iso),
+        escapeCsv(l.aksi),
+        escapeCsv(l.modul),
+        escapeCsv(l.record_id),
+        escapeCsv(l.nik_masked),
+        escapeCsv(l.nama),
+        escapeCsv(l.detail),
+        escapeCsv(l.ip_address),
+      ].join(',')
+    );
+    const csv = '\uFEFF' + [headers.map(escapeCsv).join(','), ...lines].join('\r\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="whu_audit_logs.csv"');
+    res.send(csv);
+  }
+);
+
+app.get(
+  '/api/auth/security-events',
+  requireActiveAuth,
+  requireRole('admin'),
+  (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const logs = queryAuditLogs({ limit: 500 });
+    res.json({
+      ok: true,
+      events: logs.map((l) => ({
+        id: l.id,
+        timestamp: l.timestamp_iso,
+        waktuWib: l.waktu_wib,
+        action: l.aksi,
+        module: l.modul,
+        nikMasked: l.nik_masked,
+        nama: l.nama,
+        detail: l.detail,
+        ip: l.ip_address,
+      })),
+    });
+  }
+);
+
+app.get('/api/auth/session-verify', requireActiveAuth, (req: AuthenticatedRequest, res: Response) => {
+  setNoStoreHeaders(res);
   res.json({
     ok: true,
     uid: req.activeUser?.uid,
     role: req.activeUser?.role,
+    peran: req.activeUser?.peran,
     pleton: req.activeUser?.pleton,
   });
 });
@@ -576,13 +2579,16 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-// Health check endpoint (minimal payload, no secret indicators)
+// Health check endpoint (minimal payload, no operational/PII data)
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
   });
 });
+
+// Require CSRF verification for all remaining mutating /api/* routes
+app.use('/api', requireCsrf);
 
 // Check whether the shared AI Studio public URL (ais-pre-*) is reachable (requires login)
 app.get('/api/public-url-status', requireActiveAuth, async (req, res) => {
@@ -757,29 +2763,298 @@ function wiiiMetarCondition(rawOb?: string | null, wxString?: string | null, cov
   return { desc: 'Cerah / CAVOK', thunderstorm: false, rainEstMm: 0 };
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs: number = 6000): Promise<any> {
+function httpsGetText(
+  url: string,
+  options: { timeoutMs?: number; family?: 4 | 6; accept?: string } = {}
+): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? 6000;
+  const accept = options.accept ?? 'application/json, text/plain, */*';
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err: Error | null, body?: string) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(body ?? '');
+    };
+    const req = https.get(
+      url,
+      {
+        family: options.family,
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': 'WHU-Operational-WIII/1.0',
+          Accept: accept,
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          const redirected = new URL(res.headers.location, url).toString();
+          httpsGetText(redirected, options)
+            .then((text) => finish(null, text))
+            .catch((e) => finish(e instanceof Error ? e : new Error(String(e))));
+          return;
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          if (status < 200 || status >= 300) {
+            finish(new Error(`HTTP ${status} ${res.statusMessage || ''}`.trim()));
+          } else {
+            finish(null, body);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      const secs = Math.max(1, Math.round(timeoutMs / 1000));
+      req.destroy();
+      finish(new Error(`Timeout (${secs} dtk) saat menghubungi sumber cuaca`));
+    });
+    req.on('error', (err) => {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    });
+  });
+}
+
+async function fetchTextWithTimeout(
+  url: string,
+  timeoutMs: number = 8500,
+  accept: string = 'text/plain, */*'
+): Promise<string> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const secs = Math.max(1, Math.round(timeoutMs / 1000));
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Timeout (${secs} dtk) saat menghubungi sumber cuaca`));
+  }, timeoutMs);
   try {
     const resp = await fetch(url, {
       signal: controller.signal,
       headers: {
         'User-Agent': 'WHU-Operational-WIII/1.0',
-        Accept: 'application/json',
+        Accept: accept,
       },
     });
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
     }
-    return await resp.json();
+    return await resp.text();
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || /operation was aborted/i.test(String(err?.message || ''))) {
+      throw new Error(`Timeout (${secs} dtk) saat menghubungi sumber cuaca`);
+    }
+    throw err instanceof Error ? err : new Error(String(err));
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs: number = 8500): Promise<any> {
+  const raw = await fetchTextWithTimeout(url, timeoutMs, 'application/json');
+  return JSON.parse(raw);
+}
+
+function parseRawMetarWiii(rawText: string): any | null {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+
+  let headerReportIso: string | null = null;
+  let metarLine = '';
+  const headerMatch = lines[0].match(/^(\d{4})\/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})$/);
+  if (headerMatch && lines.length > 1) {
+    headerReportIso = `${headerMatch[1]}-${headerMatch[2]}-${headerMatch[3]}T${headerMatch[4]}:${headerMatch[5]}:00.000Z`;
+    metarLine = lines.slice(1).join(' ').replace(/\s+/g, ' ').trim();
+  } else {
+    metarLine = lines.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  if (!/\bWIII\b/.test(metarLine)) return null;
+
+  if (!headerReportIso) {
+    const zMatch = metarLine.match(/\b(\d{2})(\d{2})(\d{2})Z\b/);
+    if (zMatch) {
+      const now = new Date();
+      const dd = Number(zMatch[1]);
+      const hh = Number(zMatch[2]);
+      const mm = Number(zMatch[3]);
+      const candidate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), dd, hh, mm, 0));
+      if (candidate.getTime() - now.getTime() > 24 * 60 * 60 * 1000) {
+        candidate.setUTCMonth(candidate.getUTCMonth() - 1);
+      }
+      headerReportIso = candidate.toISOString();
+    }
+  }
+
+  // Only inspect main observation tokens before NOSIG / TEMPO / BECMG / RMK
+  const bodyBeforeTrend = metarLine.split(/\b(?:NOSIG|TEMPO|BECMG|RMK)\b/i)[0].trim();
+  const tokens = bodyBeforeTrend.split(/\s+/);
+
+  let wdir: number | null = null;
+  let wspd: number | null = null;
+  let wgst: number | null = null;
+  let windIdx = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const wm = tokens[i].match(/^(VRB|\d{3})(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)$/);
+    if (wm) {
+      windIdx = i;
+      wdir = wm[1] === 'VRB' ? null : Number(wm[1]);
+      const factor = wm[4] === 'MPS' ? 1.943844 : 1;
+      wspd = Number((Number(wm[2]) * factor).toFixed(1));
+      wgst = wm[3] ? Number((Number(wm[3]) * factor).toFixed(1)) : null;
+      break;
+    }
+  }
+
+  let visM: number | null = null;
+  if (/\bCAVOK\b/.test(bodyBeforeTrend)) {
+    visM = 10000;
+  } else {
+    for (let i = Math.max(0, windIdx + 1); i < tokens.length; i++) {
+      const tk = tokens[i];
+      if (/^\d{4}$/.test(tk)) {
+        const val = Number(tk);
+        visM = val === 9999 ? 10000 : val === 0 ? 50 : val;
+        break;
+      }
+    }
+  }
+
+  let temp: number | null = null;
+  let dewp: number | null = null;
+  const tdMatch = bodyBeforeTrend.match(/\b(M?\d{2})\/(M?\d{2})\b/);
+  if (tdMatch) {
+    const parseMetarSigned = (s: string) => (s.startsWith('M') ? -Number(s.slice(1)) : Number(s));
+    temp = parseMetarSigned(tdMatch[1]);
+    dewp = parseMetarSigned(tdMatch[2]);
+  }
+
+  let altim: number | null = null;
+  const qMatch = bodyBeforeTrend.match(/\bQ(\d{4})\b/);
+  if (qMatch) {
+    altim = Number(qMatch[1]);
+  } else {
+    const aMatch = bodyBeforeTrend.match(/\bA(\d{4})\b/);
+    if (aMatch) {
+      altim = Math.round((Number(aMatch[1]) / 100) * 33.8639);
+    }
+  }
+
+  let cover: string | null = null;
+  if (/\bOVC\d{3}/.test(bodyBeforeTrend)) cover = 'OVC';
+  else if (/\bBKN\d{3}/.test(bodyBeforeTrend)) cover = 'BKN';
+  else if (/\bSCT\d{3}/.test(bodyBeforeTrend)) cover = 'SCT';
+  else if (/\bFEW\d{3}/.test(bodyBeforeTrend)) cover = 'FEW';
+  else if (/\b(?:CAVOK|NSC|SKC|CLR)\b/.test(bodyBeforeTrend)) cover = 'SKC';
+
+  const wxRegex = /^[+-]?(?:VC)?(?:MI|PR|BC|DR|BL|SH|TS|FZ)?(?:DZ|RA|SN|SG|IC|PL|GR|GS|UP|BR|FG|FU|VA|DU|SA|HZ|PY|PO|SQ|FC|SS|DS)+$/;
+  const wxTokens = tokens.filter((tk) => wxRegex.test(tk));
+
+  return {
+    icaoId: 'WIII',
+    reportTime: headerReportIso || new Date().toISOString(),
+    temp,
+    dewp,
+    wdir,
+    wspd,
+    wgst,
+    visM,
+    visib: visM !== null ? (visM >= 10000 ? '6+' : Number((visM / 1609.34).toFixed(2))) : null,
+    altim,
+    cover,
+    wxString: wxTokens.length > 0 ? wxTokens.join(' ') : null,
+    rawOb: metarLine,
+    sourceFeed: 'NOAA NWS (tgftp.nws.noaa.gov)',
+  };
+}
+
+async function fetchAviationWeatherJson(url: string, timeoutMs: number = 5000): Promise<any[]> {
+  try {
+    const raw6 = await httpsGetText(url, { family: 6, timeoutMs: Math.min(3500, timeoutMs), accept: 'application/json' });
+    const parsed6 = JSON.parse(raw6);
+    if (Array.isArray(parsed6) && parsed6.length > 0) return parsed6;
+  } catch {
+    // Fallback to default DNS / IPv4
+  }
+  const rawDefault = await httpsGetText(url, { timeoutMs, accept: 'application/json' });
+  const parsedDefault = JSON.parse(rawDefault);
+  return Array.isArray(parsedDefault) ? parsedDefault : [];
+}
+
+async function fetchMetarWiiiAuthoritative(): Promise<{ obs: any; sourceFeed: string; latencyMs: number }> {
+  const t0 = Date.now();
+  const awUrl = 'https://aviationweather.gov/api/data/metar?ids=WIII&format=json';
+  const noaaUrl = 'https://tgftp.nws.noaa.gov/data/observations/metar/stations/WIII.TXT';
+
+  let lastErr: Error | null = null;
+  try {
+    const awData = await fetchAviationWeatherJson(awUrl, 5000);
+    if (awData.length > 0) {
+      return {
+        obs: awData[0],
+        sourceFeed: 'AviationWeather (METAR WIII)',
+        latencyMs: Date.now() - t0,
+      };
+    }
+  } catch (err: any) {
+    lastErr = err instanceof Error ? err : new Error(String(err));
+  }
+
+  try {
+    const noaaTxt = await httpsGetText(noaaUrl, { timeoutMs: 6500, accept: 'text/plain' });
+    const parsed = parseRawMetarWiii(noaaTxt);
+    if (parsed) {
+      return {
+        obs: parsed,
+        sourceFeed: 'NOAA NWS (METAR WIII)',
+        latencyMs: Date.now() - t0,
+      };
+    }
+    throw new Error('Format METAR WIII dari NOAA kosong/tidak dikenali');
+  } catch (err: any) {
+    const noaaErr = err instanceof Error ? err : new Error(String(err));
+    throw new Error(noaaErr.message || lastErr?.message || 'Gagal mengambil METAR WIII');
+  }
+}
+
+async function fetchTafWiiiAuthoritative(): Promise<string | null> {
+  try {
+    const awTaf = await fetchAviationWeatherJson(
+      'https://aviationweather.gov/api/data/taf?ids=WIII&format=json',
+      5000
+    );
+    if (awTaf.length > 0 && awTaf[0]?.rawTAF) return String(awTaf[0].rawTAF);
+  } catch {
+    // Fallback to NOAA TAF feed
+  }
+  try {
+    const noaaTafTxt = await httpsGetText(
+      'https://tgftp.nws.noaa.gov/data/forecasts/taf/stations/WIII.TXT',
+      { timeoutMs: 6500, accept: 'text/plain' }
+    );
+    const lines = noaaTafTxt
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const body = lines[0]?.match(/^\d{4}\/\d{2}\/\d{2}/) ? lines.slice(1).join(' ') : lines.join(' ');
+    return body ? body.replace(/\s+/g, ' ').trim() : null;
+  } catch {
+    return null;
   }
 }
 
 let cachedWiiiWeatherBundle: { expiresAt: number; payload: any } | null = null;
 
 app.get('/api/weather/wiii', requireActiveAuth, async (req, res) => {
+  setNoStoreHeaders(res);
   const forceRefresh = req.query.force === 'true';
   if (!forceRefresh && cachedWiiiWeatherBundle && Date.now() < cachedWiiiWeatherBundle.expiresAt) {
     return res.json(cachedWiiiWeatherBundle.payload);
@@ -790,8 +3065,6 @@ app.get('/api/weather/wiii', requireActiveAuth, async (req, res) => {
   const adm4 = DEFAULT_BMKG_ADM4;
 
   const bmkgUrl = `https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4=${encodeURIComponent(adm4)}`;
-  const metarUrl = 'https://aviationweather.gov/api/data/metar?ids=WIII&format=json';
-  const tafUrl = 'https://aviationweather.gov/api/data/taf?ids=WIII&format=json';
   const openMeteoUrl = `https://api.open-meteo.com/v1/forecast?latitude=${WIII_LAT}&longitude=${WIII_LON}&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility&hourly=temperature_2m,relative_humidity_2m,precipitation,weather_code,cloud_cover,visibility,wind_speed_10m,wind_direction_10m,wind_gusts_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant&wind_speed_unit=kn&timezone=Asia%2FJakarta&forecast_days=7`;
 
   const sourceStatuses: any[] = [];
@@ -800,22 +3073,14 @@ app.get('/api/weather/wiii', requireActiveAuth, async (req, res) => {
   const [bmkgRes, metarRes, tafRes, openMeteoRes] = await Promise.allSettled([
     (async () => {
       const t0 = Date.now();
-      const data = await fetchJsonWithTimeout(bmkgUrl, 6000);
+      const data = await fetchJsonWithTimeout(bmkgUrl, 8500);
       return { data, latencyMs: Date.now() - t0 };
     })(),
+    fetchMetarWiiiAuthoritative(),
+    fetchTafWiiiAuthoritative(),
     (async () => {
       const t0 = Date.now();
-      const data = await fetchJsonWithTimeout(metarUrl, 6000);
-      return { data, latencyMs: Date.now() - t0 };
-    })(),
-    (async () => {
-      const t0 = Date.now();
-      const data = await fetchJsonWithTimeout(tafUrl, 6000);
-      return { data, latencyMs: Date.now() - t0 };
-    })(),
-    (async () => {
-      const t0 = Date.now();
-      const data = await fetchJsonWithTimeout(openMeteoUrl, 6500);
+      const data = await fetchJsonWithTimeout(openMeteoUrl, 8500);
       return { data, latencyMs: Date.now() - t0 };
     })(),
   ]);
@@ -871,22 +3136,24 @@ app.get('/api/weather/wiii', requireActiveAuth, async (req, res) => {
   let metarObs: any = null;
   let rawMetar: string | null = null;
   let rawTaf: string | null = null;
-  if (metarRes.status === 'fulfilled' && Array.isArray(metarRes.value.data) && metarRes.value.data.length > 0) {
-    metarObs = metarRes.value.data[0];
+  if (metarRes.status === 'fulfilled' && metarRes.value?.obs) {
+    metarObs = metarRes.value.obs;
     rawMetar = metarObs.rawOb || null;
     sourceStatuses.push({
       id: 'METAR_WIII',
-      label: 'METAR WIII (AviationWeather)',
+      label: metarRes.value.sourceFeed || 'METAR WIII (AviationWeather)',
       priority: 2,
       status: 'ok',
       latencyMs: metarRes.value.latencyMs,
-      message: rawMetar ? `Observasi penerbangan WIII aktif` : 'METAR WIII diterima',
+      message: rawMetar
+        ? `Observasi penerbangan WIII aktif (${metarRes.value.sourceFeed})`
+        : 'METAR WIII diterima',
       fetchedAtIso,
     });
   } else {
     sourceStatuses.push({
       id: 'METAR_WIII',
-      label: 'METAR WIII (AviationWeather)',
+      label: 'METAR WIII (AviationWeather / NOAA)',
       priority: 2,
       status: 'error',
       message: metarRes.status === 'rejected' ? (metarRes.reason?.message || 'Gagal mengambil METAR WIII') : 'Data METAR WIII kosong',
@@ -894,8 +3161,8 @@ app.get('/api/weather/wiii', requireActiveAuth, async (req, res) => {
     });
   }
 
-  if (tafRes.status === 'fulfilled' && Array.isArray(tafRes.value.data) && tafRes.value.data.length > 0) {
-    rawTaf = tafRes.value.data[0]?.rawTAF || null;
+  if (tafRes.status === 'fulfilled' && tafRes.value) {
+    rawTaf = tafRes.value;
   }
 
   let openMeteoData: any = null;
@@ -1007,7 +3274,9 @@ app.get('/api/weather/wiii', requireActiveAuth, async (req, res) => {
   const metarWindDir = metarObs?.wdir !== undefined && metarObs?.wdir !== null && Number.isFinite(Number(metarObs.wdir)) ? Number(metarObs.wdir) : null;
   const metarGustKt = metarObs?.wgst !== undefined && metarObs?.wgst !== null ? Number(metarObs.wgst) : null;
   const metarVisM =
-    metarObs?.visib !== undefined && metarObs?.visib !== null
+    typeof metarObs?.visM === 'number' && Number.isFinite(metarObs.visM)
+      ? metarObs.visM
+      : metarObs?.visib !== undefined && metarObs?.visib !== null
       ? (String(metarObs.visib).includes('+') ? 10000 : Math.min(10000, Math.round(Number(metarObs.visib) * 1609.34 / 50) * 50))
       : null;
   const metarPress = metarObs?.altim !== undefined && metarObs?.altim !== null ? Number(metarObs.altim) : null;
@@ -1279,6 +3548,12 @@ function shiftWibDateMinusOneDay(dateWib: string): string {
   return getServerWibParts(new Date(ms)).dateWib;
 }
 
+function parseHhMmMinsServer(hhmm: string, fallback: number): number {
+  if (!isValidHhMm(hhmm)) return fallback;
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
 function evaluateShiftSchedule(
   now: Date,
   requestedShift?: '' | 'Dinas Pagi' | 'Dinas Malam',
@@ -1288,9 +3563,12 @@ function evaluateShiftSchedule(
   tanggalPatroli: string;
   diLuarJamDinas: boolean;
 } {
+  const cfg = getRosterConfig();
+  const pagiStart = parseHhMmMinsServer(cfg.jam_pagi_mulai, 8 * 60);
+  const pagiEnd = parseHhMmMinsServer(cfg.jam_pagi_selesai, 20 * 60);
   const wib = getServerWibParts(now);
   const mins = wib.hour * 60 + wib.minute;
-  const inPagiWindow = mins >= 8 * 60 && mins < 20 * 60;
+  const inPagiWindow = mins >= pagiStart && mins < pagiEnd;
   const shiftDinas: 'Dinas Pagi' | 'Dinas Malam' =
     requestedShift === 'Dinas Pagi' || requestedShift === 'Dinas Malam'
       ? requestedShift
@@ -1307,7 +3585,7 @@ function evaluateShiftSchedule(
   } else {
     // Dinas Malam 20:00 - 08:00 (lintas tengah malam tetap tanggal awal dinas)
     if (!existingTanggalPatroli) {
-      tanggalPatroli = mins < 8 * 60 ? shiftWibDateMinusOneDay(wib.dateWib) : wib.dateWib;
+      tanggalPatroli = mins < pagiStart ? shiftWibDateMinusOneDay(wib.dateWib) : wib.dateWib;
     }
     diLuarJamDinas = inPagiWindow;
   }
@@ -1317,6 +3595,7 @@ function evaluateShiftSchedule(
 
 // 1. Authoritative Server WIB Time
 app.get('/api/time', requireActiveAuth, (_req, res) => {
+  setNoStoreHeaders(res);
   const now = new Date();
   const wib = getServerWibParts(now);
   res.json({
@@ -1333,10 +3612,16 @@ app.get('/api/time', requireActiveAuth, (_req, res) => {
 // 2. Official Report Weather Snapshot
 // Strict Priority: (a) METAR WIII Observasi -> (b) BMKG Prakiraan -> (c) Unavailable / Manual
 app.get('/api/weather/snapshot', requireActiveAuth, async (req, res) => {
+  setNoStoreHeaders(res);
   const now = new Date();
   const nowMs = now.getTime();
+  const dbSettings = getOfficialReportSettingsServer();
+  const adminMaxExpiry = Math.max(10, Math.min(360, dbSettings.weatherExpiryMinutes || 60));
   const expiryParam = Number(req.query.expiryMinutes);
-  const expiryMinutes = Number.isFinite(expiryParam) && expiryParam > 0 ? Math.min(720, expiryParam) : 60;
+  const expiryMinutes =
+    Number.isFinite(expiryParam) && expiryParam > 0
+      ? Math.min(adminMaxExpiry, Math.max(10, expiryParam))
+      : adminMaxExpiry;
 
   let targetMs = nowMs;
   if (typeof req.query.targetIso === 'string' && req.query.targetIso.trim()) {
@@ -1346,14 +3631,13 @@ app.get('/api/weather/snapshot', requireActiveAuth, async (req, res) => {
     }
   }
 
-  const metarUrl = 'https://aviationweather.gov/api/data/metar?ids=WIII&format=json';
   const bmkgUrl = `https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4=${encodeURIComponent(DEFAULT_BMKG_ADM4)}`;
 
-  // (a) Try METAR WIII (Observasi) first
+  // (a) Try METAR WIII (Observasi) first via AviationWeather + NOAA NWS fallback
   try {
-    const metarData = await fetchJsonWithTimeout(metarUrl, 5500);
-    if (Array.isArray(metarData) && metarData.length > 0) {
-      const obs = metarData[0];
+    const metarResult = await fetchMetarWiiiAuthoritative();
+    const obs = metarResult.obs;
+    if (obs) {
       const obsIso =
         obs.reportTime ||
         (typeof obs.obsTime === 'number' ? new Date(obs.obsTime * 1000).toISOString() : now.toISOString());
@@ -1371,7 +3655,9 @@ app.get('/api/weather/snapshot', requireActiveAuth, async (req, res) => {
         const wspd = obs.wspd !== undefined && obs.wspd !== null ? Number(obs.wspd) : null;
         const wgst = obs.wgst !== undefined && obs.wgst !== null ? Number(obs.wgst) : null;
         const visM =
-          obs.visib !== undefined && obs.visib !== null
+          typeof obs.visM === 'number' && Number.isFinite(obs.visM)
+            ? obs.visM
+            : obs.visib !== undefined && obs.visib !== null
             ? String(obs.visib).includes('+')
               ? 10000
               : Math.min(10000, Math.round((Number(obs.visib) * 1609.34) / 50) * 50)
@@ -1397,6 +3683,8 @@ app.get('/api/weather/snapshot', requireActiveAuth, async (req, res) => {
           tanggalDataWib: obsWib.dateWib,
           deltaMinutes,
           isStale: false,
+          expiryMinutesApplied: expiryMinutes,
+          capturedAtIso: now.toISOString(),
           rawMetar: obs.rawOb || null,
         });
       }
@@ -1457,6 +3745,8 @@ app.get('/api/weather/snapshot', requireActiveAuth, async (req, res) => {
           tanggalDataWib: slotWib.dateWib,
           deltaMinutes,
           isStale: false,
+          expiryMinutesApplied: expiryMinutes,
+          capturedAtIso: now.toISOString(),
           rawMetar: null,
         });
       }
@@ -1480,148 +3770,62 @@ app.get('/api/weather/snapshot', requireActiveAuth, async (req, res) => {
     tanggalDataWib: '',
     deltaMinutes: null,
     isStale: true,
+    expiryMinutesApplied: expiryMinutes,
+    capturedAtIso: now.toISOString(),
     reason: 'Cuaca belum tersedia',
   });
 });
 
-// 3. Server-Authoritative Patrol Timing Actions (Start / Pause / Resume / Finish)
-const activePatrolByUid = new Map<string, { reportId: string; startedAtIso: string; pleton: string }>();
-
-app.post('/api/patrol/action', requireActiveAuth, (req: AuthenticatedRequest, res) => {
-  const uid = req.activeUser!.uid;
-  const pleton = req.activeUser!.pleton || '';
-  const action = String(req.body?.action || '').trim();
+// 3. Server-Authoritative Patrol Timing Actions (Start / Pause / Resume / Finish) persisted in SQLite
+app.post('/api/patrol/action', requireActiveAuth, requireCsrf, (req: AuthenticatedRequest, res) => {
+  setNoStoreHeaders(res);
+  const actor = req.sessionUserRow!;
+  const action = String(req.body?.action || '').trim() as 'start' | 'pause' | 'resume' | 'finish';
   const reportId = String(req.body?.reportId || '').trim();
   const requestedShift = req.body?.shiftDinas as '' | 'Dinas Pagi' | 'Dinas Malam' | undefined;
-  const currentTiming = req.body?.currentTiming || {};
+  const tanggalPatroli = typeof req.body?.tanggalPatroli === 'string' ? req.body.tanggalPatroli : undefined;
 
   if (!reportId || !['start', 'pause', 'resume', 'finish'].includes(action)) {
     return res.status(400).json({ ok: false, error: 'Parameter aksi patroli tidak valid.' });
   }
 
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const wib = getServerWibParts(now);
-
-  if (action === 'start') {
-    const existingActive = activePatrolByUid.get(uid);
-    if (existingActive && existingActive.reportId !== reportId) {
-      return res.status(409).json({
-        ok: false,
-        code: 'PATROL_OVERLAP',
-        activeReportId: existingActive.reportId,
-        error: `Masih terdapat patroli aktif pada POD Anda (${existingActive.reportId}). Selesaikan patroli sebelumnya sebelum memulai patroli baru.`,
-      });
-    }
-
-    const sched = evaluateShiftSchedule(now, requestedShift);
-    activePatrolByUid.set(uid, { reportId, startedAtIso: nowIso, pleton });
-
-    return res.json({
-      ok: true,
-      patrolTiming: {
-        status: 'berjalan',
-        startedAtIso: nowIso,
-        startedAtWib: wib.timeWib,
-        finishedAtIso: '',
-        finishedAtWib: '',
-        breaks: [],
-        totalBreakMenit: 0,
-        totalDurasiMenit: 0,
-        diLuarJamDinas: sched.diLuarJamDinas,
-        diLuarJamDinasAlasan: '',
-      },
-      shiftDinas: sched.shiftDinas,
-      tanggalPatroli: sched.tanggalPatroli,
-      waktuPatroliMulai: wib.timeWib,
-    });
-  }
-
-  const breaks: { startIso: string; endIso?: string }[] = Array.isArray(currentTiming.breaks)
-    ? currentTiming.breaks.map((b: any) => ({ ...b }))
-    : [];
-
-  if (action === 'pause') {
-    if (currentTiming.status !== 'berjalan') {
-      return res.status(400).json({ ok: false, error: 'Patroli hanya dapat dijeda saat sedang berjalan.' });
-    }
-    const openBreak = breaks.find((b) => !b.endIso);
-    if (!openBreak) {
-      breaks.push({ startIso: nowIso });
-    }
-    return res.json({
-      ok: true,
-      patrolTiming: {
-        ...currentTiming,
-        status: 'jeda',
-        breaks,
-      },
-    });
-  }
-
-  if (action === 'resume') {
-    if (currentTiming.status !== 'jeda') {
-      return res.status(400).json({ ok: false, error: 'Patroli tidak dalam kondisi jeda.' });
-    }
-    const openIdx = breaks.findIndex((b) => !b.endIso);
-    if (openIdx >= 0) {
-      breaks[openIdx] = { ...breaks[openIdx], endIso: nowIso };
-    }
-    return res.json({
-      ok: true,
-      patrolTiming: {
-        ...currentTiming,
-        status: 'berjalan',
-        breaks,
-      },
-    });
-  }
-
-  // action === 'finish'
-  const startedAtMs = Date.parse(currentTiming.startedAtIso || '');
-  if (!Number.isFinite(startedAtMs)) {
-    return res.status(400).json({ ok: false, error: 'Waktu mulai patroli tidak ditemukan.' });
-  }
-  const finalizedBreaks = breaks.map((b) => (b.endIso ? b : { ...b, endIso: nowIso }));
-  let totalBreakMs = 0;
-  for (const b of finalizedBreaks) {
-    const bs = Date.parse(b.startIso);
-    const be = Date.parse(b.endIso || nowIso);
-    if (Number.isFinite(bs) && Number.isFinite(be) && be > bs) {
-      totalBreakMs += be - bs;
-    }
-  }
-  const activeMs = Math.max(60_000, now.getTime() - startedAtMs - totalBreakMs);
-  const totalBreakMenit = Math.round(totalBreakMs / 60000);
-  const totalDurasiMenit = Math.max(1, Math.round(activeMs / 60000));
-
-  const sched = evaluateShiftSchedule(
-    now,
-    requestedShift,
-    req.body?.tanggalPatroli || undefined
+  const result = handlePatrolActionServer(
+    { action, reportId, shiftDinas: requestedShift, tanggalPatroli },
+    actor,
+    evaluateShiftSchedule
   );
-  const diLuarJamDinas = Boolean(currentTiming.diLuarJamDinas) || sched.diLuarJamDinas;
 
-  const activeRec = activePatrolByUid.get(uid);
-  if (activeRec && activeRec.reportId === reportId) {
-    activePatrolByUid.delete(uid);
+  if ('error' in result) {
+    return res.status(result.status).json({
+      ok: false,
+      code: result.code,
+      activeReportId: result.activeReportId,
+      error: result.error,
+    });
   }
 
-  return res.json({
-    ok: true,
-    patrolTiming: {
-      ...currentTiming,
-      status: 'selesai',
-      finishedAtIso: nowIso,
-      finishedAtWib: wib.timeWib,
-      breaks: finalizedBreaks,
-      totalBreakMenit,
-      totalDurasiMenit,
-      diLuarJamDinas,
-    },
-    waktuPatroliSelesai: wib.timeWib,
-    durasiPatroliMenit: totalDurasiMenit,
+  const auditActionMap = {
+    start: 'MULAI_PATROLI',
+    pause: 'JEDA_PATROLI',
+    resume: 'LANJUT_PATROLI',
+    finish: 'SELESAI_PATROLI',
+  } as const;
+
+  writeAuditLog({
+    userId: actor.id,
+    nik: actor.nik,
+    nama: actor.nama,
+    aksi: auditActionMap[action],
+    modul: 'patrol_timing',
+    recordId: reportId,
+    detail: `Aksi patroli "${action}" pada ${result.report.documentNumber}${
+      result.durasiPatroliMenit ? ` (${result.durasiPatroliMenit} menit aktif)` : ''
+    }.`,
+    ipAddress: getClientIp(req),
+    userAgent: req.headers['user-agent'] || null,
   });
+
+  return res.json(result);
 });
 
 // Helper with resilient model fallback for transient high-demand periods
@@ -3638,6 +5842,34 @@ async function startServer() {
       });
     });
 
+    // In dev mode, neutralize any previously installed production PWA Service Worker so PC/mobile never load stale UI
+    app.get('/sw.js', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.type('application/javascript').send(`
+        self.addEventListener('install', () => self.skipWaiting());
+        self.addEventListener('activate', async () => {
+          try {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((k) => caches.delete(k)));
+            await self.registration.unregister();
+            const clients = await self.clients.matchAll({ type: 'window' });
+            clients.forEach((c) => c.navigate(c.url));
+          } catch (e) {}
+        });
+      `);
+    });
+
+    app.use((req, res, next) => {
+      if (req.path === '/' || req.path === '/index.html') {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+      }
+      next();
+    });
+
     app.use(vite.middlewares);
   } else {
     // Production static serving with resilient dist path resolution
@@ -3702,9 +5934,16 @@ async function startServer() {
     });
   }
 
+  // Ensure unknown API routes always return 404 JSON even in dev
+  app.use('/api/*', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found' });
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Wildlife Management Server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+if (process.env.WHU_NO_LISTEN !== '1') {
+  startServer();
+}

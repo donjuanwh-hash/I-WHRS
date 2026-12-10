@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 import { maskNik } from '../firebase/authAccountService';
-import { UserAccountProfile, UserRole } from '../types';
+import { DinasAktifSummary, UserAccountProfile, UserRole } from '../types';
 
 interface NavbarProps {
   activeMonth: string;
@@ -56,6 +56,8 @@ interface NavbarProps {
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
   onOpenKkopAdmin?: () => void;
+  dinasAktif?: DinasAktifSummary | null;
+  serverEpochOffsetMs?: number;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -81,15 +83,17 @@ export const Navbar: React.FC<NavbarProps> = ({
   theme = 'light',
   onToggleTheme,
   onOpenKkopAdmin,
+  dinasAktif,
+  serverEpochOffsetMs = 0,
 }) => {
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  // Real-Time Clock & Shift State
-  const [currentTime, setCurrentTime] = useState<Date>(() => new Date());
+  // Server-authoritative WIB clock (client local clock ignored via serverEpochOffsetMs)
+  const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 1000);
+    const timer = setInterval(() => setTickNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
 
@@ -106,23 +110,49 @@ export const Navbar: React.FC<NavbarProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isMenuOpen]);
 
-  const { timeWibShort, shiftLabel, fullDateTimeLabel } = useMemo(() => {
-    const hour = currentTime.getHours();
-    const isMorning = hour >= 8 && hour < 20;
+  const { timeWibShort, shiftLabel, pletonShort, pletonIsEmpty, fullDateTimeLabel } = useMemo(() => {
+    const serverDate = new Date(tickNowMs + serverEpochOffsetMs);
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(serverDate);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+    const hhStr = get('hour') === '24' ? '00' : get('hour');
+    const minStr = get('minute');
+    const hour = Number(hhStr);
+    const timeWibShort = `${hhStr}:${minStr} WIB`;
+
+    const isMorning = dinasAktif ? dinasAktif.shiftAktif === 'Dinas Pagi' : hour >= 8 && hour < 20;
     const shiftLabel = isMorning ? 'Pagi' : 'Malam';
+    const pletonRaw = dinasAktif?.pletonBertugas || null;
+    const pletonShort = pletonRaw ? pletonRaw.replace('Pleton ', '') : 'Belum diisi';
+    const pletonIsEmpty = !pletonRaw;
 
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const timeWibShort = `${pad(currentTime.getHours())}:${pad(currentTime.getMinutes())} WIB`;
+    const wibDateLabel = new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Jakarta',
+      weekday: 'short',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    }).format(serverDate);
 
-    const days = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
-    const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
-      'Jul', 'Agt', 'Sep', 'Okt', 'Nov', 'Des',
-    ];
-    const fullDateTimeLabel = `${days[currentTime.getDay()]}, ${currentTime.getDate()} ${months[currentTime.getMonth()]} ${currentTime.getFullYear()} · Shift ${isMorning ? 'Dinas Pagi (08:00–20:00)' : 'Dinas Malam (20:00–08:00)'}`;
+    const shiftDesc = dinasAktif?.shiftWindowLabel
+      ? `${dinasAktif.shiftAktif} (${dinasAktif.shiftWindowLabel})`
+      : isMorning
+      ? 'Dinas Pagi (08:00–20:00 WIB)'
+      : 'Dinas Malam (20:00–08:00 WIB)';
 
-    return { timeWibShort, shiftLabel, fullDateTimeLabel };
-  }, [currentTime]);
+    const fullDateTimeLabel = `${wibDateLabel} · ${shiftDesc} · Pleton: ${
+      pletonRaw || 'Belum diisi [VERIFIKASI]'
+    }`;
+
+    return { timeWibShort, shiftLabel, pletonShort, pletonIsEmpty, fullDateTimeLabel };
+  }, [tickNowMs, serverEpochOffsetMs, dinasAktif]);
 
   return (
     <header
@@ -190,7 +220,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* RIGHT: Clock Chip + Theme Toggle + Single Primary Button + Menu Lainnya */}
       <div className="flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
-        {/* Real-time Clock & Shift Compact Chip */}
+        {/* Server-Authoritative WIB Clock, Shift & Pleton Bertugas Chip */}
         <div
           className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#F5F7F9] dark:bg-slate-800 border border-[#E5E7EB] dark:border-slate-700 text-[11px] text-[#64748B] dark:text-slate-300 font-medium"
           title={fullDateTimeLabel}
@@ -199,6 +229,16 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span className="font-semibold text-[#263238] dark:text-slate-200 tabular-nums">{timeWibShort}</span>
           <span className="text-[#E5E7EB] dark:text-slate-600">|</span>
           <span>Shift {shiftLabel}</span>
+          <span className="hidden lg:inline text-[#E5E7EB] dark:text-slate-600">·</span>
+          <span
+            className={`hidden lg:inline ${
+              pletonIsEmpty
+                ? 'italic text-[#94A3B8] dark:text-slate-400'
+                : 'font-bold text-[#0E6B6E] dark:text-[#79CDD0]'
+            }`}
+          >
+            {pletonShort}
+          </span>
         </div>
 
         {/* Hidden active-month-input to preserve ID & compatibility */}
@@ -275,6 +315,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                   className={`flex-shrink-0 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
                     isAdmin || userRole === 'admin'
                       ? 'bg-[#FFF4E5] text-[#9A5B00] border-[#FCB040]/60'
+                      : userRole === 'department_head'
+                      ? 'bg-[#EEF2FF] text-[#3730A3] border-[#818CF8]/60'
                       : userRole === 'supervisor'
                       ? 'bg-[#FFF4E5] text-[#9A5B00] border-[#FCB040]/60'
                       : 'bg-[#E8F7F7] text-[#0E6B6E] border-[#79CDD0]/60'
@@ -282,6 +324,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 >
                   {isAdmin || userRole === 'admin'
                     ? 'Administrator'
+                    : userRole === 'department_head'
+                    ? 'Department Head'
                     : userRole === 'supervisor'
                     ? 'Supervisor'
                     : 'Petugas'}

@@ -1,19 +1,8 @@
-import {
-  collection,
-  doc,
-  getDocs,
-  onSnapshot,
-  query,
-  runTransaction,
-  setDoc,
-  deleteDoc,
-  where,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './config';
-import { sanitizeForFirestore } from './firestoreService';
+import { authFetch } from './config';
 import {
   OfficialDocCode,
   OfficialReportDocument,
+  OfficialReportType,
   UserAccountProfile,
 } from '../types';
 
@@ -54,78 +43,72 @@ export function saveOfficialReportsLocalCache(list: OfficialReportDocument[]): v
 }
 
 /**
- * Reserves the next sequential official document number (reset per docCode per month)
- * via Firestore transaction on `official_doc_counters/{docCode}_{YYYY}_{MM}`.
+ * Creates a new official report on the server with atomic monthly sequential document numbering.
+ * Month & year follow `activityDate` (tanggal kegiatan in WIB), never device time.
  */
-export async function reserveOfficialDocumentNumber(
-  docCode: OfficialDocCode,
-  yearMonth: string,
-  existingReports: OfficialReportDocument[] = []
-): Promise<{ documentNumber: string; sequenceNumber: number; yearMonth: string }> {
-  const cleanYm = /^\d{4}-\d{2}$/.test(yearMonth)
-    ? yearMonth
-    : new Date().toISOString().slice(0, 7);
-  const [yyyy, mm] = cleanYm.split('-');
-  const counterId = `${docCode}_${yyyy}_${mm}`;
-  const counterRef = doc(db, OFFICIAL_DOC_COUNTERS_COLLECTION, counterId);
-
-  const localMax = existingReports
-    .filter((r) => r.docCode === docCode && r.yearMonth === cleanYm)
-    .reduce((max, r) => Math.max(max, Number(r.sequenceNumber) || 0), 0);
-
-  try {
-    const nextSeq = await runTransaction(db, async (tx) => {
-      const snap = await tx.get(counterRef);
-      const currentCloud = snap.exists() ? Number(snap.data()?.lastSequence) || 0 : 0;
-      const next = Math.max(currentCloud, localMax) + 1;
-      tx.set(
-        counterRef,
-        {
-          id: counterId,
-          docCode,
-          yearMonth: cleanYm,
-          lastSequence: next,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-      return next;
-    });
-
-    return {
-      documentNumber: formatOfficialDocumentNumber(docCode, cleanYm, nextSeq),
-      sequenceNumber: nextSeq,
-      yearMonth: cleanYm,
-    };
-  } catch (err) {
-    console.warn('Firestore sequence reservation fallback to local sequence:', err);
-    const nextSeq = localMax + 1;
-    return {
-      documentNumber: formatOfficialDocumentNumber(docCode, cleanYm, nextSeq),
-      sequenceNumber: nextSeq,
-      yearMonth: cleanYm,
-    };
+export async function createOfficialReportOnServer(params: {
+  reportType: OfficialReportType;
+  activityDate?: string;
+  pleton?: string;
+  zoneConfigVersion?: string;
+}): Promise<OfficialReportDocument> {
+  const resp = await authFetch('/api/reports', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.report) {
+    throw new Error(data?.error || 'Gagal membuat dokumen resmi di server.');
   }
+  return data.report as OfficialReportDocument;
 }
 
-export async function saveOfficialReportToCloud(report: OfficialReportDocument): Promise<void> {
-  const path = `${OFFICIAL_REPORTS_COLLECTION}/${report.id}`;
-  try {
-    const ref = doc(db, OFFICIAL_REPORTS_COLLECTION, report.id);
-    const payload = sanitizeForFirestore(report);
-    await setDoc(ref, payload, { merge: true });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+export async function saveOfficialReportToCloud(
+  report: OfficialReportDocument,
+  options?: { revisionReason?: string }
+): Promise<OfficialReportDocument> {
+  const resp = await authFetch(`/api/reports/${encodeURIComponent(report.id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      status: report.status,
+      worData: report.worData,
+      wsrData: report.wsrData,
+      whrData: report.whrData,
+      revisionReason: options?.revisionReason,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok || !data?.report) {
+    throw new Error(data?.error || 'Gagal menyimpan dokumen resmi ke server.');
   }
+  return data.report as OfficialReportDocument;
 }
 
 export async function deleteOfficialReportFromCloud(reportId: string): Promise<void> {
-  const path = `${OFFICIAL_REPORTS_COLLECTION}/${reportId}`;
+  const resp = await authFetch(`/api/reports/${encodeURIComponent(reportId)}`, {
+    method: 'DELETE',
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.ok) {
+    throw new Error(data?.error || 'Gagal menghapus dokumen resmi dari server.');
+  }
+}
+
+export async function fetchOfficialReportsScoped(
+  _userProfile?: UserAccountProfile
+): Promise<OfficialReportDocument[]> {
   try {
-    const ref = doc(db, OFFICIAL_REPORTS_COLLECTION, reportId);
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    const resp = await authFetch('/api/reports', { method: 'GET' });
+    if (!resp.ok) return [];
+    const data = await resp.json().catch(() => ({}));
+    const list = Array.isArray(data?.reports) ? (data.reports as OfficialReportDocument[]) : [];
+    saveOfficialReportsLocalCache(list);
+    return list;
+  } catch (err) {
+    console.warn('Failed server fetch for official_reports:', err);
+    return [];
   }
 }
 
@@ -133,98 +116,18 @@ export function subscribeOfficialReportsScoped(
   userProfile: UserAccountProfile,
   onUpdate: (reports: OfficialReportDocument[]) => void
 ): () => void {
-  const colRef = collection(db, OFFICIAL_REPORTS_COLLECTION);
-
-  if (userProfile.role === 'admin') {
-    return onSnapshot(
-      colRef,
-      (snap) => {
-        const items = snap.docs
-          .map((d) => d.data() as OfficialReportDocument)
-          .sort((a, b) => (b.updatedAtIso || '').localeCompare(a.updatedAtIso || ''));
-        onUpdate(items);
-      },
-      (err) => {
-        console.warn('Firestore official_reports listener:', err?.message || err);
-      }
-    );
-  }
-
-  let pletonDocs = new Map<string, OfficialReportDocument>();
-  let ownerDocs = new Map<string, OfficialReportDocument>();
-  const unsubs: (() => void)[] = [];
-
-  const emitMerged = () => {
-    const merged = new Map<string, OfficialReportDocument>();
-    pletonDocs.forEach((v, id) => merged.set(id, v));
-    ownerDocs.forEach((v, id) => merged.set(id, v));
-    const list = Array.from(merged.values()).sort((a, b) =>
-      (b.updatedAtIso || '').localeCompare(a.updatedAtIso || '')
-    );
-    onUpdate(list);
+  let active = true;
+  const refresh = () => {
+    fetchOfficialReportsScoped(userProfile).then((list) => {
+      if (active) onUpdate(list);
+    });
   };
-
-  if (userProfile.pleton) {
-    const qPleton = query(colRef, where('pleton', '==', userProfile.pleton));
-    unsubs.push(
-      onSnapshot(
-        qPleton,
-        (snap) => {
-          pletonDocs = new Map(snap.docs.map((d) => [d.id, d.data() as OfficialReportDocument]));
-          emitMerged();
-        },
-        (err) => {
-          console.warn('Firestore official_reports pleton listener:', err?.message || err);
-        }
-      )
-    );
-  }
-
-  const qOwner = query(colRef, where('created_by_uid', '==', userProfile.uid));
-  unsubs.push(
-    onSnapshot(
-      qOwner,
-      (snap) => {
-        ownerDocs = new Map(snap.docs.map((d) => [d.id, d.data() as OfficialReportDocument]));
-        emitMerged();
-      },
-      (err) => {
-        console.warn('Firestore official_reports owner listener:', err?.message || err);
-      }
-    )
-  );
-
-  return () => unsubs.forEach((u) => u());
-}
-
-export async function fetchOfficialReportsScoped(
-  userProfile: UserAccountProfile
-): Promise<OfficialReportDocument[]> {
-  const colRef = collection(db, OFFICIAL_REPORTS_COLLECTION);
-  try {
-    if (userProfile.role === 'admin') {
-      const snap = await getDocs(colRef);
-      return snap.docs
-        .map((d) => d.data() as OfficialReportDocument)
-        .sort((a, b) => (b.updatedAtIso || '').localeCompare(a.updatedAtIso || ''));
-    }
-
-    const queries = [getDocs(query(colRef, where('created_by_uid', '==', userProfile.uid)))];
-    if (userProfile.pleton) {
-      queries.push(getDocs(query(colRef, where('pleton', '==', userProfile.pleton))));
-    }
-    const snaps = await Promise.all(queries);
-    const merged = new Map<string, OfficialReportDocument>();
-    snaps.forEach((s) =>
-      s.docs.forEach((d) => merged.set(d.id, d.data() as OfficialReportDocument))
-    );
-    return Array.from(merged.values()).sort((a, b) =>
-      (b.updatedAtIso || '').localeCompare(a.updatedAtIso || '')
-    );
-  } catch (err) {
-    console.warn('Failed scoped fetch for official_reports:', err);
-    return [];
-  }
+  refresh();
+  const timer = window.setInterval(refresh, 30_000);
+  return () => {
+    active = false;
+    window.clearInterval(timer);
+  };
 }
 
 export function findActiveWorPatrolForPod(
@@ -243,4 +146,3 @@ export function findActiveWorPatrolForPod(
   }
   return null;
 }
-

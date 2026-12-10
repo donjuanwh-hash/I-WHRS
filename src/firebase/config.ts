@@ -19,9 +19,40 @@ export function getSecondaryProvisioningAuth(): Auth {
   return getAuth(secondaryApp);
 }
 
+export function getCsrfTokenFromCookie(): string {
+  if (typeof document === 'undefined') return '';
+  const match = document.cookie.match(/(?:^|;\s*)whu_csrf=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+export async function ensureCsrfCookie(): Promise<string> {
+  const existing = getCsrfTokenFromCookie();
+  if (existing) return existing;
+  try {
+    const resp = await fetch('/api/auth/csrf', {
+      method: 'GET',
+      credentials: 'include',
+    });
+    const data = await resp.json().catch(() => null);
+    return data?.csrfToken || getCsrfTokenFromCookie() || '';
+  } catch {
+    return getCsrfTokenFromCookie();
+  }
+}
+
 // Helper for authenticated API calls to Express backend
-export async function getAuthFetchHeaders(extraHeaders: Record<string, string> = {}): Promise<Record<string, string>> {
+export async function getAuthFetchHeaders(
+  extraHeaders: Record<string, string> = {},
+  method: string = 'GET'
+): Promise<Record<string, string>> {
   const headers: Record<string, string> = { ...extraHeaders };
+  const upperMethod = method.toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(upperMethod)) {
+    const csrf = await ensureCsrfCookie();
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
+  }
   const user = auth.currentUser;
   if (user) {
     try {
@@ -34,6 +65,31 @@ export async function getAuthFetchHeaders(extraHeaders: Record<string, string> =
     }
   }
   return headers;
+}
+
+export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const method = (init.method || 'GET').toUpperCase();
+  const baseHeaders: Record<string, string> = {};
+  if (init.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        baseHeaders[k] = v;
+      });
+    } else if (Array.isArray(init.headers)) {
+      init.headers.forEach(([k, v]) => {
+        baseHeaders[k] = v;
+      });
+    } else {
+      Object.assign(baseHeaders, init.headers);
+    }
+  }
+  const headers = await getAuthFetchHeaders(baseHeaders, method);
+  return fetch(input, {
+    ...init,
+    method,
+    headers,
+    credentials: 'include',
+  });
 }
 
 // Initialize Firestore with specific database ID if configured
